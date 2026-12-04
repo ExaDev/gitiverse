@@ -10,11 +10,13 @@ pub mod ipc;
 pub mod repo_store;
 pub mod sync;
 pub mod tailscale;
+pub mod web;
 
 pub use config::{
     CiConfig, DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_LISTEN_ADDR, DEFAULT_PUBLIC_HUB,
-    DEFAULT_SOCKET_NAME, GITIVERSE_HOME_ENV, LanConfig, MailboxLimitsConfig, NodeConfig,
-    TailscaleConfig, is_loopback_hub, normalize_hub_url, resolve_data_dir,
+    DEFAULT_SOCKET_NAME, DEFAULT_WEB_LISTEN_ADDR, GITIVERSE_HOME_ENV, LanConfig,
+    MailboxLimitsConfig, NodeConfig, TailscaleConfig, is_loopback_hub, normalize_hub_url,
+    resolve_data_dir,
 };
 pub use daemon::{DaemonHandle, NodeDaemon};
 pub use error::NodeError;
@@ -36,3 +38,4 @@ pub use tailscale::{
     CliTailscaleProvider, TailscalePeer, TailscaleProvider, TailscaleSnapshot,
     is_tailscale_address, parse_tailscale_status_json,
 };
+pub use web::start_web_server;

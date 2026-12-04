@@ -219,6 +219,8 @@ pub struct RefUpdateWire {
 pub struct DaemonStatus {
     pub actor_id: ActorId,
     pub listen_addrs: Vec<String>,
+    #[serde(default)]
+    pub web_listen_addr: Option<String>,
     pub relay_hub_enabled: bool,
     pub direct_peer_count: usize,
     pub connected_hubs: Vec<String>,
@@ -465,6 +467,7 @@ pub async fn execute_ipc_request(
         IpcRequest::Status => {
             let cfg = runtime.config.read().await.clone();
             let listen_addrs = runtime.listen_addrs.read().await.clone();
+            let web_listen_addr = runtime.web_listen_addr.read().await.clone();
             let direct_peer_count = runtime
                 .direct_sessions
                 .read()
@@ -483,6 +486,7 @@ pub async fn execute_ipc_request(
             Ok(IpcPayload::Status(DaemonStatus {
                 actor_id: runtime.actor_id(),
                 listen_addrs,
+                web_listen_addr,
                 relay_hub_enabled: cfg.enable_relay_hub,
                 direct_peer_count,
                 connected_hubs,

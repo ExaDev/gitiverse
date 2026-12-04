@@ -24,6 +24,9 @@ pub const DEFAULT_INTERACTIVE_LISTEN_ADDR: &str = "0.0.0.0:9418";
 /// Default public `wire-mesh` relay hub used by interactive nodes when no override is configured.
 pub const DEFAULT_PUBLIC_HUB: &str = "wss://mesh.exadev.io/";
 
+/// Default loopback HTTP listen address for the embedded local Web UI (`gitiverse web` / `--web-listen`).
+pub const DEFAULT_WEB_LISTEN_ADDR: &str = "127.0.0.1:9420";
+
 /// Default Unix socket filename inside `data_dir`.
 pub const DEFAULT_SOCKET_NAME: &str = "gitiverse.sock";
 
@@ -211,6 +214,8 @@ pub struct NodeConfig {
     #[serde(default)]
     pub ws_use_tls: bool,
     #[serde(default)]
+    pub web_listen_addr: Option<String>,
+    #[serde(default)]
     pub lan_discovery: LanConfig,
     #[serde(default)]
     pub enable_relay_hub: bool,
@@ -239,6 +244,7 @@ impl NodeConfig {
             require_client_cert: true,
             ws_listen_addr: None,
             ws_use_tls: false,
+            web_listen_addr: None,
             lan_discovery: LanConfig::default(),
             enable_relay_hub: false,
             mailbox_limits: MailboxLimitsConfig::default(),
@@ -466,6 +472,7 @@ mod tests {
         let mut cfg = NodeConfig::with_data_dir(tmp.path());
         cfg.enable_relay_hub = true;
         cfg.ws_listen_addr = Some("127.0.0.1:9419".to_owned());
+        cfg.web_listen_addr = Some("127.0.0.1:9420".to_owned());
         cfg.upstream_hubs = vec!["127.0.0.1:9420".to_owned()];
         cfg.ci.enabled = true;
         cfg.ci.allow_local_process = true;
@@ -520,6 +527,7 @@ mod tests {
         assert_eq!(loaded.tailscale, TailscaleConfig::default());
         assert!(!loaded.tailscale.enabled);
         assert!(loaded.auto_dial_discovered_peers);
+        assert_eq!(loaded.web_listen_addr, None);
         assert_eq!(loaded.upstream_hubs, vec!["127.0.0.1:9420".to_owned()]);
     }
 

@@ -1,0 +1,1807 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gitiverse</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-subtle: #f6f8fa;
+    --bg-elevated: #ffffff;
+    --border: #d0d7de;
+    --border-muted: #e5e9f0;
+    --text: #1f2328;
+    --text-muted: #59636e;
+    --accent: #0969da;
+    --accent-hover: #0550ae;
+    --accent-bg: #ddf4ff;
+    --success: #1a7f37;
+    --success-bg: #dafbe1;
+    --danger: #cf222e;
+    --danger-bg: #ffebe9;
+    --warn: #9a6700;
+    --warn-bg: #fff8c5;
+    --purple: #8250df;
+    --purple-bg: #fbefff;
+    --diff-add-bg: #e6ffec;
+    --diff-add-fg: #116329;
+    --diff-del-bg: #ffebe9;
+    --diff-del-fg: #82071e;
+    --diff-hunk-bg: #ddf4ff;
+    --diff-hunk-fg: #0550ae;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0d1117;
+    --bg-subtle: #161b22;
+    --bg-elevated: #1c2128;
+    --border: #30363d;
+    --border-muted: #21262d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-hover: #79c0ff;
+    --accent-bg: rgba(56, 139, 253, 0.15);
+    --success: #3fb950;
+    --success-bg: rgba(46, 160, 67, 0.18);
+    --danger: #f85149;
+    --danger-bg: rgba(248, 81, 73, 0.18);
+    --warn: #d29922;
+    --warn-bg: rgba(187, 128, 9, 0.2);
+    --purple: #a371f7;
+    --purple-bg: rgba(163, 113, 247, 0.18);
+    --diff-add-bg: rgba(46, 160, 67, 0.16);
+    --diff-add-fg: #aff5b4;
+    --diff-del-bg: rgba(248, 81, 73, 0.16);
+    --diff-del-fg: #ffdcd7;
+    --diff-hunk-bg: rgba(56, 139, 253, 0.16);
+    --diff-hunk-fg: #79c0ff;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--bg);
+  }
+
+  a { color: var(--accent); text-decoration: none; cursor: pointer; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: var(--mono); font-size: 12.5px; }
+
+  header.topbar {
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 16px;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  nav.top-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .nav-btn {
+    background: transparent;
+    color: var(--text-muted);
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .nav-btn:hover { background: var(--border-muted); color: var(--text); }
+  .nav-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    border-color: var(--border);
+    font-weight: 600;
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+  }
+  .pill.public, .pill.open, .pill.pass, .pill.allowed {
+    color: var(--success);
+    background: var(--success-bg);
+    border-color: transparent;
+  }
+  .pill.private, .pill.closed, .pill.fail, .pill.blocked {
+    color: var(--danger);
+    background: var(--danger-bg);
+    border-color: transparent;
+  }
+  .pill.merged {
+    color: var(--purple);
+    background: var(--purple-bg);
+    border-color: transparent;
+  }
+  .pill.running, .pill.warn {
+    color: var(--warn);
+    background: var(--warn-bg);
+    border-color: transparent;
+  }
+  .pill.info {
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-color: transparent;
+  }
+
+  main.container {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+
+  .toast {
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toast.show { display: flex; }
+  .toast.error { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
+  .toast.success { background: var(--success-bg); color: var(--success); border-color: var(--success); }
+  .toast.info { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+
+  .card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 16px;
+    overflow: hidden;
+  }
+
+  .card-header {
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-weight: 600;
+  }
+
+  .card-body { padding: 14px; }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+  }
+
+  .kv-list {
+    display: grid;
+    grid-template-columns: 160px 1fr;
+    gap: 8px 12px;
+    align-items: start;
+  }
+  .kv-key { color: var(--text-muted); font-size: 12.5px; font-weight: 500; }
+  .kv-val { word-break: break-all; }
+
+  label.field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 10px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13.5px;
+  }
+  textarea { font-family: var(--mono); font-size: 12.5px; min-height: 76px; resize: vertical; }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-bg);
+  }
+
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row-between { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+
+  button.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button.btn:hover { background: var(--border-muted); }
+  button.btn.primary {
+    background: var(--success);
+    border-color: transparent;
+    color: #fff;
+  }
+  button.btn.primary:hover { filter: brightness(0.95); }
+  button.btn.accent {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+  }
+  button.btn.danger {
+    color: var(--danger);
+    border-color: var(--danger);
+    background: transparent;
+  }
+  button.btn.danger:hover { background: var(--danger-bg); }
+  button.btn.sm { padding: 3px 8px; font-size: 12px; }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-muted);
+    vertical-align: top;
+  }
+  th {
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--bg-subtle);
+  }
+  tr:last-child td { border-bottom: none; }
+  tr.hoverable:hover td { background: var(--bg-subtle); }
+
+  .subtabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+  .subtab {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 8px 14px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .subtab:hover { color: var(--text); }
+  .subtab.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+
+  .repo-item {
+    padding: 14px;
+    border-bottom: 1px solid var(--border-muted);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .repo-item:last-child { border-bottom: none; }
+
+  .muted { color: var(--text-muted); }
+  .small { font-size: 12px; }
+  .mono { font-family: var(--mono); }
+
+  .code-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12.5px;
+  }
+  .code-table td {
+    padding: 1px 10px;
+    border: none;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .code-ln {
+    width: 48px;
+    min-width: 48px;
+    text-align: right;
+    color: var(--text-muted);
+    user-select: none;
+    border-right: 1px solid var(--border-muted) !important;
+  }
+
+  .diff-block {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-x: auto;
+    margin: 0;
+  }
+  .diff-line { padding: 1px 10px; white-space: pre; }
+  .diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+  .diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-fg); }
+  .diff-meta { color: var(--text-muted); font-weight: 600; }
+
+  .comment-box {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  .comment-head {
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-muted);
+    padding: 6px 12px;
+    font-size: 12.5px;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .comment-body {
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .empty {
+    padding: 24px;
+    text-align: center;
+    color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="row">
+    <div class="brand" id="brand-home" style="cursor:pointer;">
+      <span class="brand-mark">gv</span>
+      <span>gitiverse</span>
+    </div>
+    <nav class="top-nav" id="top-nav">
+      <button class="nav-btn active" data-view="repos">Repositories</button>
+      <button class="nav-btn" data-view="status">Status &amp; Peers</button>
+      <button class="nav-btn" data-view="tokens">Tokens</button>
+    </nav>
+  </div>
+  <div class="topbar-right">
+    <span class="pill mono" id="node-actor-pill" title="Local node ActorId">node: ...</span>
+    <button class="btn sm" id="refresh-btn">Refresh</button>
+    <button class="btn sm" id="theme-toggle">Theme</button>
+  </div>
+</header>
+
+<main class="container">
+  <div id="toast" class="toast" role="status">
+    <span id="toast-msg"></span>
+    <button class="btn sm" id="toast-close">Dismiss</button>
+  </div>
+  <div id="app"></div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  const state = {
+    view: "repos",
+    status: null,
+    peersData: null,
+    tokens: [],
+    repos: [],
+    selectedRepo: null,
+    repoTab: "code",
+    refsData: null,
+    currentRev: "",
+    currentPath: "",
+    codeMode: "files",
+    treeData: null,
+    blobData: null,
+    commitsData: null,
+    selectedCommitOid: null,
+    commitDetail: null,
+    issues: [],
+    issueFilter: "open",
+    selectedIssueId: null,
+    prs: [],
+    selectedPrId: null,
+    prDetail: null,
+    checks: [],
+    checksCommitFilter: ""
+  };
+
+  function initTheme() {
+    const saved = localStorage.getItem("gitiverse-theme");
+    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const theme = saved || (prefersDark ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+    document.getElementById("theme-toggle").textContent = theme === "dark" ? "Light mode" : "Dark mode";
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("gitiverse-theme", next);
+    document.getElementById("theme-toggle").textContent = next === "dark" ? "Light mode" : "Dark mode";
+  }
+
+  function showToast(msg, kind) {
+    const el = document.getElementById("toast");
+    const msgEl = document.getElementById("toast-msg");
+    el.className = "toast show " + (kind || "info");
+    msgEl.textContent = msg;
+  }
+
+  function hideToast() {
+    document.getElementById("toast").className = "toast";
+  }
+
+  async function apiFetch(path, options) {
+    const opts = options ? Object.assign({}, options) : {};
+    const method = (opts.method || "GET").toUpperCase();
+    const headers = Object.assign({}, opts.headers || {});
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-Gitiverse-Request"] = "1";
+      if (opts.body !== undefined && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
+    }
+    opts.headers = headers;
+    const res = await fetch(path, opts);
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }
+    }
+    if (!res.ok) {
+      const message = (data && (data.error || data.message)) || ("HTTP " + res.status);
+      throw new Error(message);
+    }
+    return data;
+  }
+
+  function esc(str) {
+    return String(str === null || str === undefined ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function shortId(id) {
+    if (!id) return "";
+    const s = String(id);
+    if (s.startsWith("gitiverse:") && s.length > 22) {
+      return "gitiverse:" + s.slice(10, 18) + "..." + s.slice(-6);
+    }
+    if (s.length > 16) {
+      return s.slice(0, 10) + "..." + s.slice(-6);
+    }
+    return s;
+  }
+
+  function fmtTime(msOrSecs, isSeconds) {
+    if (!msOrSecs) return "-";
+    const ms = isSeconds ? Number(msOrSecs) * 1000 : Number(msOrSecs);
+    try { return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + "Z"; }
+    catch (_) { return String(msOrSecs); }
+  }
+
+  function fmtBytes(n) {
+    if (n === null || n === undefined) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
+    return (n / (1024 * 1024)).toFixed(2) + " MiB";
+  }
+
+  function setActiveNav() {
+    const btns = document.querySelectorAll("#top-nav .nav-btn");
+    btns.forEach((b) => {
+      const v = b.getAttribute("data-view");
+      b.classList.toggle("active", state.view === v || (state.view === "repo" && v === "repos"));
+    });
+  }
+
+  async function loadCoreStatus() {
+    const status = await apiFetch("/api/status");
+    state.status = status;
+    const pill = document.getElementById("node-actor-pill");
+    pill.textContent = "actor: " + shortId(status.actor_id);
+    pill.title = status.actor_id;
+  }
+
+  async function loadRepos() {
+    const data = await apiFetch("/api/repos");
+    state.repos = data.repos || [];
+  }
+
+  async function loadStatusViewData() {
+    const [status, peersData] = await Promise.all([
+      apiFetch("/api/status"),
+      apiFetch("/api/peers")
+    ]);
+    state.status = status;
+    state.peersData = peersData;
+  }
+
+  async function loadTokensViewData() {
+    const [tokData, repoData] = await Promise.all([
+      apiFetch("/api/tokens"),
+      apiFetch("/api/repos")
+    ]);
+    state.tokens = tokData.tokens || [];
+    state.repos = repoData.repos || [];
+  }
+
+  async function openRepo(repoId) {
+    const found = state.repos.find((r) => r.repo_id === repoId);
+    if (found) {
+      state.selectedRepo = found;
+    } else {
+      state.selectedRepo = await apiFetch("/api/repos/" + encodeURIComponent(repoId));
+    }
+    state.view = "repo";
+    state.repoTab = "code";
+    state.currentRev = "";
+    state.currentPath = "";
+    state.codeMode = "files";
+    state.blobData = null;
+    state.selectedCommitOid = null;
+    state.commitDetail = null;
+    state.selectedIssueId = null;
+    state.selectedPrId = null;
+    state.prDetail = null;
+    state.checksCommitFilter = "";
+    setActiveNav();
+    await loadRepoTabData();
+    render();
+  }
+
+  async function loadRepoTabData() {
+    if (!state.selectedRepo) return;
+    const rid = encodeURIComponent(state.selectedRepo.repo_id);
+    state.selectedRepo = await apiFetch("/api/repos/" + rid);
+    if (state.repoTab === "code") {
+      const refs = await apiFetch("/api/repos/" + rid + "/refs");
+      state.refsData = refs;
+      if (!state.currentRev) {
+        state.currentRev = refs.default_rev || "";
+      }
+      if (state.codeMode === "commits") {
+        await loadCommits();
+      } else {
+        await loadTree();
+      }
+    } else if (state.repoTab === "issues") {
+      const res = await apiFetch("/api/repos/" + rid + "/issues");
+      state.issues = res.issues || [];
+    } else if (state.repoTab === "prs") {
+      const [res, refs] = await Promise.all([
+        apiFetch("/api/repos/" + rid + "/prs"),
+        apiFetch("/api/repos/" + rid + "/refs")
+      ]);
+      state.prs = res.prs || [];
+      state.refsData = refs;
+      if (state.selectedPrId) {
+        state.prDetail = await apiFetch("/api/repos/" + rid + "/prs/" + encodeURIComponent(state.selectedPrId));
+      }
+    } else if (state.repoTab === "checks") {
+      const q = state.checksCommitFilter ? "?commit=" + encodeURIComponent(state.checksCommitFilter) : "";
+      const res = await apiFetch("/api/repos/" + rid + "/checks" + q);
+      state.checks = res.checks || [];
+    }
+  }
+
+  async function loadTree() {
+    const rid = encodeURIComponent(state.selectedRepo.repo_id);
+    const params = new URLSearchParams();
+    if (state.currentRev) params.set("rev", state.currentRev);
+    if (state.currentPath) params.set("path", state.currentPath);
+    const qs = params.toString();
+    state.treeData = await apiFetch("/api/repos/" + rid + "/tree" + (qs ? "?" + qs : ""));
+    state.blobData = null;
+  }
+
+  async function loadBlob(path) {
+    const rid = encodeURIComponent(state.selectedRepo.repo_id);
+    const params = new URLSearchParams();
+    if (state.currentRev) params.set("rev", state.currentRev);
+    params.set("path", path);
+    state.blobData = await apiFetch("/api/repos/" + rid + "/blob?" + params.toString());
+  }
+
+  async function loadCommits() {
+    const rid = encodeURIComponent(state.selectedRepo.repo_id);
+    const params = new URLSearchParams();
+    if (state.currentRev) params.set("rev", state.currentRev);
+    params.set("limit", "40");
+    state.commitsData = await apiFetch("/api/repos/" + rid + "/commits?" + params.toString());
+  }
+
+  async function loadCommitDetail(oid) {
+    const rid = encodeURIComponent(state.selectedRepo.repo_id);
+    state.selectedCommitOid = oid;
+    state.commitDetail = await apiFetch("/api/repos/" + rid + "/commit/" + encodeURIComponent(oid));
+  }
+
+  function renderDiffHtml(diffText, truncated) {
+    if (!diffText) return '<div class="empty">No diff changes to display.</div>';
+    const lines = diffText.split("\n");
+    let html = '<div class="diff-block">';
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let cls = "diff-line";
+      if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
+      else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
+      else if (line.startsWith("@@")) cls += " diff-hunk";
+      else if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("---") || line.startsWith("+++")) cls += " diff-meta";
+      html += '<div class="' + cls + '">' + esc(line || " ") + "</div>";
+    }
+    if (truncated) {
+      html += '<div class="diff-line diff-meta">... diff output truncated at 1 MiB limit ...</div>';
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderStatusView() {
+    const st = state.status;
+    const pd = state.peersData || { peers: [], direct_sessions: [], hub_sessions: [] };
+    if (!st) return '<div class="empty">Loading node status...</div>';
+
+    const directRows = (pd.direct_sessions || []).map((s) =>
+      '<tr><td class="mono">' + esc(s.peer) + '</td><td class="mono">' + esc(s.address || "(inbound)") + '</td><td><span class="pill open">connected</span></td></tr>'
+    ).join("");
+
+    const hubRows = (pd.hub_sessions || []).map((h) =>
+      '<tr><td class="mono">' + esc(h.address) + '</td><td>' + esc((h.directory || []).length) + ' peer(s) in directory</td><td><span class="pill info">hub</span></td></tr>'
+    ).join("");
+
+    const knownRows = (pd.peers || []).map((p) => {
+      const statusPill = p.connected
+        ? '<span class="pill open">' + esc(p.route || "connected") + "</span>"
+        : '<span class="pill">known</span>';
+      return "<tr>" +
+        '<td class="mono">' + esc(p.actor_id) + "</td>" +
+        "<td>" + esc(p.label || "-") + "</td>" +
+        '<td class="mono small">' + esc((p.addresses || []).join(", ") || "-") + "</td>" +
+        "<td>" + statusPill + "</td>" +
+        "</tr>";
+    }).join("");
+
+    return `
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header"><span>Local Node</span><span class="pill open">${esc(st.repo_count)} repos</span></div>
+          <div class="card-body">
+            <div class="kv-list">
+              <div class="kv-key">ActorId</div>
+              <div class="kv-val mono">${esc(st.actor_id)} <button class="btn sm copy-btn" data-copy="${esc(st.actor_id)}">Copy</button></div>
+              <div class="kv-key">Listen addresses</div>
+              <div class="kv-val mono">${esc((st.listen_addrs || []).join(", ") || "(none / standalone web)")}</div>
+              <div class="kv-key">Web UI address</div>
+              <div class="kv-val mono">${esc(st.web_listen_addr || window.location.host)}</div>
+              <div class="kv-key">Data directory</div>
+              <div class="kv-val mono">${esc(st.data_dir)}</div>
+              <div class="kv-key">Relay hub mode</div>
+              <div class="kv-val">${st.relay_hub_enabled ? '<span class="pill info">enabled</span>' : '<span class="pill">disabled</span>'}</div>
+              <div class="kv-key">Discovery</div>
+              <div class="kv-val row">
+                <span class="pill ${st.discovery.tailscale_enabled ? "open" : ""}">Tailscale: ${st.discovery.tailscale_enabled ? "on (port " + esc(st.discovery.tailscale_port) + ")" : "off"}</span>
+                <span class="pill ${st.discovery.lan_enabled ? "open" : ""}">LAN: ${st.discovery.lan_enabled ? "on (" + esc(st.discovery.lan_multicast_group) + ":" + esc(st.discovery.lan_port) + ")" : "off"}</span>
+                <span class="pill ${st.discovery.auto_dial_discovered_peers ? "open" : ""}">Auto-dial: ${st.discovery.auto_dial_discovered_peers ? "on" : "off"}</span>
+              </div>
+              <div class="kv-key">Upstream hubs</div>
+              <div class="kv-val mono small">${esc((st.discovery.upstream_hubs || []).join(", ") || "(none)")}</div>
+              <div class="kv-key">Local CI runner</div>
+              <div class="kv-val">${st.ci.enabled ? '<span class="pill open">enabled</span>' : '<span class="pill">disabled</span>'}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">Connect Peer</div>
+          <div class="card-body">
+            <form id="connect-peer-form">
+              <label class="field">Peer address (host:port, actor@host:port, or ws:// / wss://)
+                <input type="text" name="address" placeholder="127.0.0.1:9418" required>
+              </label>
+              <label class="field">Expected ActorId (optional if not using actor@addr)
+                <input type="text" name="expected_peer" placeholder="64-hex ActorId">
+              </label>
+              <label class="field">Label (optional)
+                <input type="text" name="label" placeholder="peer-node">
+              </label>
+              <button class="btn primary" type="submit">Connect Peer</button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">Connected Direct Peers &amp; Hubs</div>
+        <table>
+          <thead><tr><th>Peer / Hub</th><th>Address / Directory</th><th>State</th></tr></thead>
+          <tbody>
+            ${directRows || ""}
+            ${hubRows || ""}
+            ${!directRows && !hubRows ? '<tr><td colspan="3" class="empty">No active peer or hub connections.</td></tr>' : ""}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-header">Known Peers</div>
+        <table>
+          <thead><tr><th>ActorId</th><th>Label</th><th>Addresses</th><th>Status</th></tr></thead>
+          <tbody>
+            ${knownRows || '<tr><td colspan="4" class="empty">No persisted peers yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderTokensView() {
+    const repoOpts = state.repos.map((r) =>
+      '<option value="' + esc(r.repo_id) + '">' + esc(r.name) + " (" + esc(shortId(r.repo_id)) + ")</option>"
+    ).join("");
+
+    const rows = state.tokens.map((t) => {
+      const badge = t.valid
+        ? '<span class="pill open">valid</span>'
+        : '<span class="pill fail">' + esc(t.status_reason || "invalid") + "</span>";
+      return "<tr>" +
+        '<td class="mono small">' + esc(shortId(t.token_id_hex)) + ' <button class="btn sm copy-btn" data-copy="' + esc(t.token_id_hex) + '">Copy ID</button></td>' +
+        "<td><code>" + esc(t.capability) + "</code></td>" +
+        '<td class="mono small">' + esc(t.scope_path || t.scope_kind) + "</td>" +
+        '<td class="mono small">' + esc(shortId(t.bearer)) + "</td>" +
+        '<td class="small">' + esc(fmtTime(t.expires, false)) + "</td>" +
+        "<td>" + badge + "</td>" +
+        '<td class="row"><button class="btn sm copy-btn" data-copy="' + esc(t.token_cbor_hex) + '">Copy CBOR</button>' +
+        '<button class="btn sm danger revoke-token-btn" data-token-id="' + esc(t.token_id_hex) + '">Revoke</button></td>' +
+        "</tr>";
+    }).join("");
+
+    return `
+      <div class="card">
+        <div class="card-header">Grant / Mint Capability Token</div>
+        <div class="card-body">
+          <form id="grant-token-form">
+            <div class="form-row">
+              <label class="field">Repository ID
+                <input type="text" name="repo_id" list="repo-id-list" placeholder="gitiverse:..." required>
+                <datalist id="repo-id-list">${repoOpts}</datalist>
+              </label>
+              <label class="field">Bearer ActorId
+                <input type="text" name="bearer" placeholder="64-hex ActorId" required>
+              </label>
+              <label class="field">Capability
+                <select name="capability">
+                  <option value="read">read</option>
+                  <option value="write">write</option>
+                  <option value="maintain">maintain</option>
+                  <option value="ci">ci</option>
+                </select>
+              </label>
+              <label class="field">Expires (seconds)
+                <input type="number" name="expires_secs" value="86400" min="1" required>
+              </label>
+            </div>
+            <div class="row-between" style="margin-top:6px;">
+              <label class="row small muted" style="cursor:pointer;">
+                <input type="checkbox" name="deliver"> Require live wire-mesh delivery (uncheck to mint &amp; store locally if peer offline)
+              </label>
+              <button class="btn primary" type="submit">Mint / Grant Token</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">Stored Capability Tokens (${state.tokens.length})</div>
+        <table>
+          <thead><tr><th>Token ID</th><th>Capability</th><th>Scope</th><th>Bearer</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${rows || '<tr><td colspan="7" class="empty">No capability tokens stored.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderReposView() {
+    const items = state.repos.map((r) => {
+      const visCls = r.visibility === "private" ? "private" : "public";
+      const checks = (r.merge_policy && r.merge_policy.required_checks) || [];
+      return `
+        <div class="repo-item">
+          <div>
+            <div class="row">
+              <a class="open-repo-link" data-repo-id="${esc(r.repo_id)}" style="font-size:16px;font-weight:600;">${esc(r.name)}</a>
+              <span class="pill ${visCls}">${esc(r.visibility)}</span>
+              <span class="pill">quorum: ${esc(r.merge_policy ? r.merge_policy.quorum : 1)}</span>
+              ${checks.length ? '<span class="pill info">checks: ' + esc(checks.join(", ")) + "</span>" : ""}
+            </div>
+            <div class="muted" style="margin-top:4px;">${esc(r.description || "No description")}</div>
+            <div class="mono small muted" style="margin-top:4px;">${esc(r.repo_id)}</div>
+          </div>
+          <div class="row">
+            <button class="btn sm sync-repo-btn" data-repo-id="${esc(r.repo_id)}">Sync</button>
+            <button class="btn sm accent open-repo-btn" data-repo-id="${esc(r.repo_id)}">Browse</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="card">
+        <div class="card-header">Create Repository</div>
+        <div class="card-body">
+          <form id="create-repo-form">
+            <div class="form-row">
+              <label class="field">Name
+                <input type="text" name="name" placeholder="my-repo" required>
+              </label>
+              <label class="field">Visibility
+                <select name="visibility">
+                  <option value="public">public</option>
+                  <option value="private">private</option>
+                </select>
+              </label>
+              <label class="field">Merge Quorum
+                <input type="number" name="quorum" value="1" min="0" required>
+              </label>
+              <label class="field">Required Checks (comma-separated)
+                <input type="text" name="required_checks" placeholder="ci, clippy">
+              </label>
+            </div>
+            <label class="field">Description
+              <input type="text" name="description" placeholder="Decentralised peer-to-peer repository">
+            </label>
+            <label class="field">Additional Maintainer ActorIds (comma-separated, optional)
+              <input type="text" name="maintainers" placeholder="">
+            </label>
+            <button class="btn primary" type="submit">Create Repository</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">Repositories (${state.repos.length})</div>
+        <div>
+          ${items || '<div class="empty">No repositories yet. Create one above or sync from a peer.</div>'}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCodeTab() {
+    const refs = state.refsData || { refs: {}, branches: [], tags: [], default_rev: null };
+    const allRefs = Object.keys(refs.refs || {});
+    const refOpts = allRefs.map((r) => {
+      const sel = r === state.currentRev ? " selected" : "";
+      return '<option value="' + esc(r) + '"' + sel + ">" + esc(r.replace(/^refs\/(heads|tags)\//, "")) + " (" + esc(r) + ")</option>";
+    }).join("");
+
+    const pathParts = state.currentPath ? state.currentPath.split("/") : [];
+    let crumbs = '<a class="crumb-link" data-path="">root</a>';
+    let acc = "";
+    for (let i = 0; i < pathParts.length; i++) {
+      acc = acc ? acc + "/" + pathParts[i] : pathParts[i];
+      crumbs += ' / <a class="crumb-link" data-path="' + esc(acc) + '">' + esc(pathParts[i]) + "</a>";
+    }
+
+    const controls = `
+      <div class="card">
+        <div class="card-body row-between">
+          <div class="row">
+            <label class="small muted">Ref:</label>
+            <select id="rev-select" style="width:auto;min-width:220px;">
+              ${refOpts || '<option value="">(empty repository)</option>'}
+            </select>
+            <button class="btn sm ${state.codeMode === "files" ? "accent" : ""}" id="mode-files-btn">Files</button>
+            <button class="btn sm ${state.codeMode === "commits" ? "accent" : ""}" id="mode-commits-btn">Commits</button>
+          </div>
+          <div class="mono small">${crumbs}</div>
+        </div>
+      </div>
+    `;
+
+    if (state.codeMode === "commits") {
+      const commits = (state.commitsData && state.commitsData.commits) || [];
+      const commitRows = commits.map((c) => `
+        <tr class="hoverable commit-row" data-oid="${esc(c.oid)}" style="cursor:pointer;">
+          <td class="mono"><a class="commit-link" data-oid="${esc(c.oid)}">${esc(c.short_oid)}</a></td>
+          <td>${esc(c.subject)}</td>
+          <td>${esc(c.author_name)}</td>
+          <td class="small muted">${esc(fmtTime(c.timestamp, true))}</td>
+        </tr>
+      `).join("");
+
+      let detailHtml = "";
+      if (state.commitDetail) {
+        const cd = state.commitDetail;
+        const fileRows = (cd.files || []).map((f) =>
+          '<div class="row-between small mono" style="padding:4px 0;border-bottom:1px solid var(--border-muted);">' +
+          "<span>" + esc(f.path) + "</span>" +
+          "<span>" + (f.binary ? "binary" : ('<span style="color:var(--success);">+' + esc(f.additions) + '</span> <span style="color:var(--danger);">-' + esc(f.deletions) + "</span>")) + "</span>" +
+          "</div>"
+        ).join("");
+        detailHtml = `
+          <div class="card">
+            <div class="card-header">
+              <span>Commit ${esc(cd.commit.short_oid)}: ${esc(cd.commit.subject)}</span>
+              <span class="mono small muted">${esc(cd.commit.oid)}</span>
+            </div>
+            <div class="card-body">
+              <div class="small muted" style="margin-bottom:8px;">
+                Author: ${esc(cd.commit.author_name)} &lt;${esc(cd.commit.author_email)}&gt; at ${esc(fmtTime(cd.commit.timestamp, true))}
+              </div>
+              ${cd.commit.body ? '<pre style="white-space:pre-wrap;margin:0 0 12px 0;">' + esc(cd.commit.body) + "</pre>" : ""}
+              ${fileRows ? '<div style="margin-bottom:12px;">' + fileRows + "</div>" : ""}
+              ${renderDiffHtml(cd.diff, cd.diff_truncated)}
+            </div>
+          </div>
+        `;
+      }
+
+      return controls + `
+        <div class="card">
+          <div class="card-header">Commit History</div>
+          <table>
+            <thead><tr><th>Commit</th><th>Subject</th><th>Author</th><th>Date</th></tr></thead>
+            <tbody>${commitRows || '<tr><td colspan="4" class="empty">No commits on this ref yet.</td></tr>'}</tbody>
+          </table>
+        </div>
+        ${detailHtml}
+      `;
+    }
+
+    const entries = (state.treeData && state.treeData.entries) || [];
+    const parentRow = state.currentPath
+      ? '<tr class="hoverable"><td colspan="3"><a class="crumb-link" data-path="' + esc(state.currentPath.split("/").slice(0, -1).join("/")) + '">..</a></td></tr>'
+      : "";
+    const treeRows = entries.map((e) => {
+      const icon = e.kind === "tree" ? "[dir] " : "";
+      const linkCls = e.kind === "tree" ? "tree-dir-link" : "tree-file-link";
+      return '<tr class="hoverable">' +
+        '<td>' + icon + '<a class="' + linkCls + '" data-path="' + esc(e.path) + '">' + esc(e.name) + "</a></td>" +
+        '<td class="mono small muted">' + esc(e.kind) + "</td>" +
+        '<td class="small muted" style="text-align:right;">' + esc(e.size !== null && e.size !== undefined ? fmtBytes(e.size) : "-") + "</td>" +
+        "</tr>";
+    }).join("");
+
+    let blobHtml = "";
+    if (state.blobData) {
+      const b = state.blobData;
+      let contentHtml = "";
+      if (b.is_binary) {
+        contentHtml = '<div class="empty">Binary file (' + esc(fmtBytes(b.size)) + ") cannot be previewed as UTF-8 text.</div>";
+      } else {
+        const lines = (b.content || "").split("\n");
+        const codeRows = lines.map((line, idx) =>
+          '<tr><td class="code-ln">' + (idx + 1) + "</td><td>" + esc(line) + "</td></tr>"
+        ).join("");
+        contentHtml = '<div style="overflow-x:auto;"><table class="code-table"><tbody>' + codeRows + "</tbody></table></div>";
+      }
+      blobHtml = `
+        <div class="card">
+          <div class="card-header">
+            <span class="mono">${esc(b.path)}</span>
+            <div class="row">
+              <span class="pill">${esc(fmtBytes(b.size))}</span>
+              ${b.truncated ? '<span class="pill warn">truncated at 512 KiB</span>' : ""}
+              ${b.is_binary ? '<span class="pill info">binary</span>' : ""}
+              <button class="btn sm" id="close-blob-btn">Close Preview</button>
+            </div>
+          </div>
+          ${contentHtml}
+        </div>
+      `;
+    }
+
+    return controls + `
+      <div class="card">
+        <div class="card-header">
+          <span>Files ${state.currentRev ? "at " + esc(state.currentRev) : ""}</span>
+          <span class="mono small muted">${state.treeData && state.treeData.commit_oid ? esc(shortId(state.treeData.commit_oid)) : ""}</span>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>Type</th><th style="text-align:right;">Size</th></tr></thead>
+          <tbody>
+            ${parentRow}
+            ${treeRows || '<tr><td colspan="3" class="empty">Empty tree or no commits pushed yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+      ${blobHtml}
+    `;
+  }
+
+  function renderIssuesTab() {
+    const filtered = state.issues.filter((i) => {
+      if (state.issueFilter === "all") return true;
+      return String(i.status).toLowerCase() === state.issueFilter;
+    });
+
+    const selected = state.issues.find((i) => i.id === state.selectedIssueId) || null;
+
+    const listRows = filtered.map((i) => {
+      const stLower = String(i.status).toLowerCase();
+      const labels = (i.labels || []).map((l) => '<span class="pill info">' + esc(l) + "</span>").join(" ");
+      return `
+        <div class="repo-item">
+          <div>
+            <div class="row">
+              <span class="pill ${stLower === "open" ? "open" : "closed"}">${esc(i.status)}</span>
+              <a class="open-issue-link" data-issue-id="${esc(i.id)}" style="font-weight:600;">${esc(i.title)}</a>
+              ${labels}
+            </div>
+            <div class="small muted mono" style="margin-top:4px;">
+              ${esc(shortId(i.id))} by ${esc(shortId(i.author))} | ${(i.comments || []).length} comment(s) | ${esc(fmtTime(i.created_at, false))}
+            </div>
+          </div>
+          <button class="btn sm open-issue-link" data-issue-id="${esc(i.id)}">View</button>
+        </div>
+      `;
+    }).join("");
+
+    let detailHtml = "";
+    if (selected) {
+      const isOpen = String(selected.status).toLowerCase() === "open";
+      const nextStatus = isOpen ? "Closed" : "Open";
+      const commentsHtml = (selected.comments || []).map((c) => `
+        <div class="comment-box">
+          <div class="comment-head">
+            <span class="mono">${esc(shortId(c.author))}</span>
+            <span class="muted">${esc(fmtTime(c.created_at, false))}</span>
+          </div>
+          <div class="comment-body">${esc(c.body)}</div>
+        </div>
+      `).join("");
+
+      detailHtml = `
+        <div class="card">
+          <div class="card-header">
+            <div class="row">
+              <span class="pill ${isOpen ? "open" : "closed"}">${esc(selected.status)}</span>
+              <span>${esc(selected.title)}</span>
+            </div>
+            <div class="row">
+              <button class="btn sm toggle-issue-state-btn" data-issue-id="${esc(selected.id)}" data-status="${esc(nextStatus)}">${isOpen ? "Close Issue" : "Reopen Issue"}</button>
+              <button class="btn sm" id="close-issue-detail">Back</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="small muted mono" style="margin-bottom:10px;">
+              ID: ${esc(selected.id)} | Author: ${esc(selected.author)}
+            </div>
+            <div class="comment-box">
+              <div class="comment-head"><span>Description</span><span class="muted">${esc(fmtTime(selected.created_at, false))}</span></div>
+              <div class="comment-body">${esc(selected.body || "(no description)")}</div>
+            </div>
+            ${commentsHtml}
+            <form id="issue-comment-form" data-issue-id="${esc(selected.id)}">
+              <label class="field">Add Comment
+                <textarea name="body" placeholder="Write a comment..." required></textarea>
+              </label>
+              <button class="btn primary" type="submit">Comment</button>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="card">
+        <div class="card-header">Open New Issue</div>
+        <div class="card-body">
+          <form id="open-issue-form">
+            <div class="form-row">
+              <label class="field">Title
+                <input type="text" name="title" placeholder="Describe the bug or feature" required>
+              </label>
+              <label class="field">Labels (comma-separated)
+                <input type="text" name="labels" placeholder="bug, triage">
+              </label>
+            </div>
+            <label class="field">Body
+              <textarea name="body" placeholder="Details..."></textarea>
+            </label>
+            <button class="btn primary" type="submit">Open Issue</button>
+          </form>
+        </div>
+      </div>
+
+      ${detailHtml}
+
+      <div class="card">
+        <div class="card-header">
+          <span>Issues (${filtered.length})</span>
+          <div class="row">
+            <button class="btn sm issue-filter-btn ${state.issueFilter === "open" ? "accent" : ""}" data-filter="open">Open</button>
+            <button class="btn sm issue-filter-btn ${state.issueFilter === "closed" ? "accent" : ""}" data-filter="closed">Closed</button>
+            <button class="btn sm issue-filter-btn ${state.issueFilter === "all" ? "accent" : ""}" data-filter="all">All</button>
+          </div>
+        </div>
+        <div>
+          ${listRows || '<div class="empty">No matching issues.</div>'}
+        </div>
+      </div>
+    `;
+  }
+
+  function prStatusBadge(pr) {
+    if (pr.status === "Open") return '<span class="pill open">Open</span>';
+    if (pr.status === "Closed") return '<span class="pill closed">Closed</span>';
+    if (pr.status && pr.status.Merged) return '<span class="pill merged">Merged</span>';
+    return '<span class="pill">' + esc(JSON.stringify(pr.status)) + "</span>";
+  }
+
+  function renderPrsTab() {
+    const refs = state.refsData && state.refsData.refs ? Object.keys(state.refsData.refs) : [];
+    const listHtml = state.prs.map((pr) => {
+      const gate = pr.merge_gate || { allowed: true };
+      const ciBadge = gate.allowed
+        ? '<span class="pill pass">CI ok</span>'
+        : '<span class="pill fail">CI blocked</span>';
+      const quorumBadge = pr.quorum_met
+        ? '<span class="pill pass">quorum ' + esc((pr.approvals || []).length) + "/" + esc(pr.quorum_required) + "</span>"
+        : '<span class="pill warn">quorum ' + esc((pr.approvals || []).length) + "/" + esc(pr.quorum_required) + "</span>";
+      return `
+        <div class="repo-item">
+          <div>
+            <div class="row">
+              ${prStatusBadge(pr)}
+              <a class="open-pr-link" data-pr-id="${esc(pr.id)}" style="font-weight:600;">${esc(pr.title)}</a>
+              ${quorumBadge}
+              ${ciBadge}
+            </div>
+            <div class="small muted mono" style="margin-top:4px;">
+              ${esc(pr.base_ref)} &lt;- ${esc(shortId(pr.head_commit))} | ${esc(shortId(pr.id))}
+            </div>
+          </div>
+          <button class="btn sm open-pr-link" data-pr-id="${esc(pr.id)}">Review</button>
+        </div>
+      `;
+    }).join("");
+
+    let detailHtml = "";
+    if (state.prDetail) {
+      const pr = state.prDetail;
+      const gate = pr.merge_gate || { allowed: true, missing: [], pending: [], failed: [] };
+      const isOpen = pr.status === "Open";
+      const verdictsHtml = (pr.all_verdicts || []).map((v) => `
+        <div class="comment-box">
+          <div class="comment-head">
+            <span><strong>${esc(v.verdict)}</strong> by <span class="mono">${esc(shortId(v.author))}</span> on <span class="mono">${esc(shortId(v.commit))}</span></span>
+            <span class="muted">${esc(fmtTime(v.timestamp, false))}</span>
+          </div>
+          ${v.body ? '<div class="comment-body">' + esc(v.body) + "</div>" : ""}
+        </div>
+      `).join("");
+
+      const inlineHtml = (pr.review_comments || []).map((c) => `
+        <div class="comment-box">
+          <div class="comment-head">
+            <span class="mono">${esc(c.path)}:${esc(c.line)} (${esc(shortId(c.commit))})</span>
+            <span class="mono muted">${esc(shortId(c.author))} at ${esc(fmtTime(c.timestamp, false))}</span>
+          </div>
+          <div class="comment-body">${esc(c.body)}</div>
+        </div>
+      `).join("");
+
+      const gateSummary = gate.allowed
+        ? '<span class="pill pass">Required checks passed</span>'
+        : '<span class="pill fail">Blocked (missing: ' + esc((gate.missing || []).join(", ") || "none") + ", pending: " + esc((gate.pending || []).join(", ") || "none") + ", failed: " + esc((gate.failed || []).join(", ") || "none") + ")</span>";
+
+      detailHtml = `
+        <div class="card">
+          <div class="card-header">
+            <div class="row">
+              ${prStatusBadge(pr)}
+              <span>${esc(pr.title)}</span>
+            </div>
+            <div class="row">
+              ${isOpen ? '<button class="btn sm primary merge-pr-btn" data-pr-id="' + esc(pr.id) + '">Merge Pull Request</button>' : ""}
+              <button class="btn sm" id="close-pr-detail">Back</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="kv-list" style="margin-bottom:12px;">
+              <div class="kv-key">PR ID</div><div class="kv-val mono">${esc(pr.id)}</div>
+              <div class="kv-key">Branches</div><div class="kv-val mono">${esc(pr.base_ref)} (${esc(shortId(pr.base_commit))}) &lt;- ${esc(pr.head_commit)}</div>
+              <div class="kv-key">Quorum</div><div class="kv-val">${pr.quorum_met ? '<span class="pill pass">Met (' + esc((pr.approvals || []).length) + "/" + esc(pr.quorum_required) + ")</span>" : '<span class="pill warn">Pending (' + esc((pr.approvals || []).length) + "/" + esc(pr.quorum_required) + ")</span>"} ${pr.has_blocking_changes ? '<span class="pill fail">Changes requested</span>' : ""}</div>
+              <div class="kv-key">CI Gate</div><div class="kv-val">${gateSummary}</div>
+              <div class="kv-key">Description</div><div class="kv-val" style="white-space:pre-wrap;">${esc(pr.description || "(no description)")}</div>
+            </div>
+
+            <div class="card" style="margin-top:12px;">
+              <div class="card-header">Pull Request Diff</div>
+              <div class="card-body">
+                ${pr.diff_error ? '<div class="muted">' + esc(pr.diff_error) + "</div>" : renderDiffHtml(pr.diff, pr.diff_truncated)}
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-header">Reviews (${(pr.all_verdicts || []).length})</div>
+                <div class="card-body">
+                  ${verdictsHtml || '<div class="muted small" style="margin-bottom:10px;">No reviews yet.</div>'}
+                  <form id="pr-review-form" data-pr-id="${esc(pr.id)}">
+                    <label class="field">Verdict
+                      <select name="verdict">
+                        <option value="Approve">Approve</option>
+                        <option value="RequestChanges">RequestChanges</option>
+                        <option value="Comment">Comment</option>
+                      </select>
+                    </label>
+                    <label class="field">Review Summary (optional)
+                      <textarea name="body" placeholder="LGTM..."></textarea>
+                    </label>
+                    <button class="btn accent" type="submit">Submit Review</button>
+                  </form>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">Inline Comments (${(pr.review_comments || []).length})</div>
+                <div class="card-body">
+                  ${inlineHtml || '<div class="muted small" style="margin-bottom:10px;">No inline comments yet.</div>'}
+                  <form id="pr-comment-form" data-pr-id="${esc(pr.id)}">
+                    <div class="form-row">
+                      <label class="field">File Path
+                        <input type="text" name="path" placeholder="src/lib.rs" required>
+                      </label>
+                      <label class="field">Line
+                        <input type="number" name="line" value="1" min="1" required>
+                      </label>
+                    </div>
+                    <label class="field">Comment
+                      <textarea name="body" placeholder="Inline review note..." required></textarea>
+                    </label>
+                    <button class="btn primary" type="submit">Add Inline Comment</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="card">
+        <div class="card-header">Propose Pull Request</div>
+        <div class="card-body">
+          <form id="propose-pr-form">
+            <div class="form-row">
+              <label class="field">Title
+                <input type="text" name="title" placeholder="Feature or fix title" required>
+              </label>
+              <label class="field">Base Ref / Branch
+                <input type="text" name="base" value="refs/heads/main" list="pr-ref-list" required>
+              </label>
+              <label class="field">Head Branch or Commit OID
+                <input type="text" name="head" placeholder="feature or 40-hex commit OID" list="pr-ref-list" required>
+              </label>
+            </div>
+            <datalist id="pr-ref-list">
+              ${refs.map((r) => '<option value="' + esc(r) + '"></option>').join("")}
+            </datalist>
+            <label class="field">Description
+              <textarea name="description" placeholder="Summary of changes..."></textarea>
+            </label>
+            <button class="btn primary" type="submit">Propose Pull Request</button>
+          </form>
+        </div>
+      </div>
+
+      ${detailHtml}
+
+      <div class="card">
+        <div class="card-header">Pull Requests (${state.prs.length})</div>
+        <div>${listHtml || '<div class="empty">No pull requests yet.</div>'}</div>
+      </div>
+    `;
+  }
+
+  function renderChecksTab() {
+    const rows = state.checks.map((c) => {
+      const st = String(c.status).toLowerCase();
+      return "<tr>" +
+        "<td><strong>" + esc(c.job_name) + "</strong></td>" +
+        '<td><span class="pill ' + esc(st) + '">' + esc(c.status) + "</span></td>" +
+        '<td class="mono small">' + esc(c.commit_oid) + "</td>" +
+        '<td class="mono small">' + esc(shortId(c.runner_id)) + "</td>" +
+        '<td class="mono small">' + esc(shortId(c.spec_digest)) + "</td>" +
+        '<td class="small">' + esc(fmtTime(c.finished_at, false)) + "</td>" +
+        "</tr>";
+    }).join("");
+
+    return `
+      <div class="card">
+        <div class="card-header">
+          <span>Signed CI Check Attestations (${state.checks.length})</span>
+          <form id="checks-filter-form" class="row">
+            <input type="text" name="commit" value="${esc(state.checksCommitFilter)}" placeholder="Filter by 40/64-hex commit OID" style="width:280px;">
+            <button class="btn sm" type="submit">Filter</button>
+            ${state.checksCommitFilter ? '<button class="btn sm" type="button" id="clear-checks-filter">Clear</button>' : ""}
+          </form>
+        </div>
+        <table>
+          <thead><tr><th>Job</th><th>Status</th><th>Commit</th><th>Runner</th><th>Spec Digest</th><th>Finished</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="6" class="empty">No signed CI check attestations recorded for this repository.</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderRepoBrowser() {
+    const r = state.selectedRepo;
+    if (!r) return '<div class="empty">No repository selected.</div>';
+    const visCls = r.visibility === "private" ? "private" : "public";
+    let body = "";
+    if (state.repoTab === "code") body = renderCodeTab();
+    else if (state.repoTab === "issues") body = renderIssuesTab();
+    else if (state.repoTab === "prs") body = renderPrsTab();
+    else if (state.repoTab === "checks") body = renderChecksTab();
+
+    return `
+      <div class="card">
+        <div class="card-body row-between">
+          <div>
+            <div class="row">
+              <button class="btn sm" id="back-repos-btn">&larr; Repositories</button>
+              <strong style="font-size:18px;">${esc(r.name)}</strong>
+              <span class="pill ${visCls}">${esc(r.visibility)}</span>
+              <span class="pill">quorum ${esc(r.merge_policy ? r.merge_policy.quorum : 1)}</span>
+            </div>
+            <div class="small muted mono" style="margin-top:6px;">
+              ${esc(r.repo_id)} | founder: ${esc(shortId(r.founder))} | maintainers: ${esc((r.maintainers || []).length)}
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn sm sync-repo-btn" data-repo-id="${esc(r.repo_id)}">Sync Repo</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab ${state.repoTab === "code" ? "active" : ""}" data-tab="code">Code</button>
+        <button class="subtab ${state.repoTab === "issues" ? "active" : ""}" data-tab="issues">Issues</button>
+        <button class="subtab ${state.repoTab === "prs" ? "active" : ""}" data-tab="prs">Pull Requests</button>
+        <button class="subtab ${state.repoTab === "checks" ? "active" : ""}" data-tab="checks">Checks</button>
+      </div>
+
+      ${body}
+    `;
+  }
+
+  function render() {
+    const app = document.getElementById("app");
+    if (state.view === "status") app.innerHTML = renderStatusView();
+    else if (state.view === "tokens") app.innerHTML = renderTokensView();
+    else if (state.view === "repos") app.innerHTML = renderReposView();
+    else if (state.view === "repo") app.innerHTML = renderRepoBrowser();
+  }
+
+  async function refreshCurrentView() {
+    try {
+      await loadCoreStatus();
+      if (state.view === "status") await loadStatusViewData();
+      else if (state.view === "tokens") await loadTokensViewData();
+      else if (state.view === "repos") await loadRepos();
+      else if (state.view === "repo") await loadRepoTabData();
+      render();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  document.getElementById("theme-toggle").addEventListener("click", toggleTheme);
+  document.getElementById("toast-close").addEventListener("click", hideToast);
+  document.getElementById("refresh-btn").addEventListener("click", refreshCurrentView);
+  document.getElementById("brand-home").addEventListener("click", async () => {
+    state.view = "repos";
+    setActiveNav();
+    await refreshCurrentView();
+  });
+
+  document.getElementById("top-nav").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest(".nav-btn");
+    if (!btn) return;
+    state.view = btn.getAttribute("data-view");
+    setActiveNav();
+    await refreshCurrentView();
+  });
+
+  document.getElementById("app").addEventListener("click", async (ev) => {
+    const copyBtn = ev.target.closest(".copy-btn");
+    if (copyBtn) {
+      const val = copyBtn.getAttribute("data-copy") || "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(val);
+        showToast("Copied to clipboard.", "success");
+      }
+      return;
+    }
+
+    const openRepoEl = ev.target.closest(".open-repo-link, .open-repo-btn");
+    if (openRepoEl) {
+      try { await openRepo(openRepoEl.getAttribute("data-repo-id")); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const syncBtn = ev.target.closest(".sync-repo-btn");
+    if (syncBtn) {
+      try {
+        const rid = syncBtn.getAttribute("data-repo-id");
+        await apiFetch("/api/repos/" + encodeURIComponent(rid) + "/sync", { method: "POST", body: "{}" });
+        showToast("Repository synchronised.", "success");
+        await refreshCurrentView();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const revokeBtn = ev.target.closest(".revoke-token-btn");
+    if (revokeBtn) {
+      try {
+        const tid = revokeBtn.getAttribute("data-token-id");
+        await apiFetch("/api/tokens/revoke", { method: "POST", body: JSON.stringify({ token_id_hex: tid }) });
+        showToast("Token revoked.", "success");
+        await refreshCurrentView();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "back-repos-btn") {
+      state.view = "repos";
+      setActiveNav();
+      await refreshCurrentView();
+      return;
+    }
+
+    const subtab = ev.target.closest(".subtab");
+    if (subtab) {
+      state.repoTab = subtab.getAttribute("data-tab");
+      try { await loadRepoTabData(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "mode-files-btn") {
+      state.codeMode = "files";
+      try { await loadTree(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "mode-commits-btn") {
+      state.codeMode = "commits";
+      try { await loadCommits(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const crumbOrDir = ev.target.closest(".crumb-link, .tree-dir-link");
+    if (crumbOrDir) {
+      state.currentPath = crumbOrDir.getAttribute("data-path") || "";
+      state.codeMode = "files";
+      try { await loadTree(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const fileLink = ev.target.closest(".tree-file-link");
+    if (fileLink) {
+      try { await loadBlob(fileLink.getAttribute("data-path")); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "close-blob-btn") {
+      state.blobData = null;
+      render();
+      return;
+    }
+
+    const commitRow = ev.target.closest(".commit-link, .commit-row");
+    if (commitRow) {
+      try { await loadCommitDetail(commitRow.getAttribute("data-oid")); render(); }
+      catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const issueFilterBtn = ev.target.closest(".issue-filter-btn");
+    if (issueFilterBtn) {
+      state.issueFilter = issueFilterBtn.getAttribute("data-filter");
+      render();
+      return;
+    }
+
+    const openIssueBtn = ev.target.closest(".open-issue-link");
+    if (openIssueBtn) {
+      state.selectedIssueId = openIssueBtn.getAttribute("data-issue-id");
+      render();
+      return;
+    }
+
+    if (ev.target.id === "close-issue-detail") {
+      state.selectedIssueId = null;
+      render();
+      return;
+    }
+
+    const toggleIssueBtn = ev.target.closest(".toggle-issue-state-btn");
+    if (toggleIssueBtn) {
+      try {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const iid = encodeURIComponent(toggleIssueBtn.getAttribute("data-issue-id"));
+        const status = toggleIssueBtn.getAttribute("data-status");
+        await apiFetch("/api/repos/" + rid + "/issues/" + iid + "/state", {
+          method: "POST",
+          body: JSON.stringify({ status })
+        });
+        showToast("Issue updated to " + status + ".", "success");
+        await loadRepoTabData();
+        render();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    const openPrBtn = ev.target.closest(".open-pr-link");
+    if (openPrBtn) {
+      try {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        state.selectedPrId = openPrBtn.getAttribute("data-pr-id");
+        state.prDetail = await apiFetch("/api/repos/" + rid + "/prs/" + encodeURIComponent(state.selectedPrId));
+        render();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "close-pr-detail") {
+      state.selectedPrId = null;
+      state.prDetail = null;
+      render();
+      return;
+    }
+
+    const mergePrBtn = ev.target.closest(".merge-pr-btn");
+    if (mergePrBtn) {
+      try {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const pid = encodeURIComponent(mergePrBtn.getAttribute("data-pr-id"));
+        await apiFetch("/api/repos/" + rid + "/prs/" + pid + "/merge", { method: "POST", body: "{}" });
+        showToast("Pull request merged.", "success");
+        await loadRepoTabData();
+        render();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "clear-checks-filter") {
+      state.checksCommitFilter = "";
+      try { await loadRepoTabData(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+    }
+  });
+
+  document.getElementById("app").addEventListener("change", async (ev) => {
+    if (ev.target.id === "rev-select") {
+      state.currentRev = ev.target.value;
+      state.currentPath = "";
+      state.blobData = null;
+      state.commitDetail = null;
+      try { await loadRepoTabData(); render(); }
+      catch (err) { showToast(err.message, "error"); }
+    }
+  });
+
+  document.getElementById("app").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const fd = new FormData(form);
+    try {
+      if (form.id === "connect-peer-form") {
+        const address = String(fd.get("address") || "").trim();
+        const expected = String(fd.get("expected_peer") || "").trim();
+        const label = String(fd.get("label") || "").trim();
+        const res = await apiFetch("/api/peers/connect", {
+          method: "POST",
+          body: JSON.stringify({
+            address,
+            expected_peer: expected || null,
+            label: label || null
+          })
+        });
+        showToast("Connected to peer " + res.actor_id, "success");
+        form.reset();
+        await refreshCurrentView();
+      } else if (form.id === "grant-token-form") {
+        const repo_id = String(fd.get("repo_id") || "").trim();
+        const bearer = String(fd.get("bearer") || "").trim();
+        const capability = String(fd.get("capability") || "read");
+        const expires_secs = Number(fd.get("expires_secs") || 86400);
+        const deliver = form.querySelector('input[name="deliver"]').checked;
+        const res = await apiFetch("/api/tokens/grant", {
+          method: "POST",
+          body: JSON.stringify({ repo_id, bearer, capability, expires_secs, deliver })
+        });
+        showToast("Token ready (" + shortId(res.token_id_hex) + ", delivered=" + res.delivered + ").", "success");
+        form.reset();
+        await refreshCurrentView();
+      } else if (form.id === "create-repo-form") {
+        const name = String(fd.get("name") || "").trim();
+        const description = String(fd.get("description") || "").trim();
+        const visibility = String(fd.get("visibility") || "public");
+        const quorum = Number(fd.get("quorum") || 1);
+        const required_checks = String(fd.get("required_checks") || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const maintainers = String(fd.get("maintainers") || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const repo = await apiFetch("/api/repos", {
+          method: "POST",
+          body: JSON.stringify({ name, description, visibility, quorum, required_checks, maintainers })
+        });
+        showToast("Created repository " + repo.name + ".", "success");
+        form.reset();
+        await refreshCurrentView();
+      } else if (form.id === "open-issue-form") {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const title = String(fd.get("title") || "").trim();
+        const body = String(fd.get("body") || "");
+        const labels = String(fd.get("labels") || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const issue = await apiFetch("/api/repos/" + rid + "/issues", {
+          method: "POST",
+          body: JSON.stringify({ title, body, labels })
+        });
+        state.selectedIssueId = issue.id;
+        showToast("Opened issue.", "success");
+        form.reset();
+        await loadRepoTabData();
+        render();
+      } else if (form.id === "issue-comment-form") {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const iid = encodeURIComponent(form.getAttribute("data-issue-id"));
+        const body = String(fd.get("body") || "");
+        await apiFetch("/api/repos/" + rid + "/issues/" + iid + "/comment", {
+          method: "POST",
+          body: JSON.stringify({ body })
+        });
+        showToast("Comment posted.", "success");
+        await loadRepoTabData();
+        render();
+      } else if (form.id === "propose-pr-form") {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const title = String(fd.get("title") || "").trim();
+        const base = String(fd.get("base") || "").trim();
+        const head = String(fd.get("head") || "").trim();
+        const description = String(fd.get("description") || "");
+        const pr = await apiFetch("/api/repos/" + rid + "/prs", {
+          method: "POST",
+          body: JSON.stringify({ title, description, base, head })
+        });
+        state.selectedPrId = pr.id;
+        showToast("Pull request proposed.", "success");
+        form.reset();
+        await loadRepoTabData();
+        render();
+      } else if (form.id === "pr-review-form") {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const pid = encodeURIComponent(form.getAttribute("data-pr-id"));
+        const verdict = String(fd.get("verdict") || "Comment");
+        const body = String(fd.get("body") || "").trim();
+        await apiFetch("/api/repos/" + rid + "/prs/" + pid + "/review", {
+          method: "POST",
+          body: JSON.stringify({ verdict, body: body || null })
+        });
+        showToast("Review submitted.", "success");
+        await loadRepoTabData();
+        render();
+      } else if (form.id === "pr-comment-form") {
+        const rid = encodeURIComponent(state.selectedRepo.repo_id);
+        const pid = encodeURIComponent(form.getAttribute("data-pr-id"));
+        const path = String(fd.get("path") || "").trim();
+        const line = Number(fd.get("line") || 1);
+        const body = String(fd.get("body") || "");
+        await apiFetch("/api/repos/" + rid + "/prs/" + pid + "/comment", {
+          method: "POST",
+          body: JSON.stringify({ path, line, body })
+        });
+        showToast("Inline comment added.", "success");
+        await loadRepoTabData();
+        render();
+      } else if (form.id === "checks-filter-form") {
+        state.checksCommitFilter = String(fd.get("commit") || "").trim();
+        await loadRepoTabData();
+        render();
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  initTheme();
+  refreshCurrentView();
+})();
+</script>
+</body>
+</html>

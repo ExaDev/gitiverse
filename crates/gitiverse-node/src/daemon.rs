@@ -41,6 +41,7 @@ pub struct DaemonHandle {
     pub actor_id: gitiverse_core::ActorId,
     pub listen_addr: String,
     pub ws_listen_addr: Option<String>,
+    pub web_listen_addr: Option<String>,
     pub socket_path: PathBuf,
     pub runtime: Arc<NodeRuntime>,
     shutdown_tx: watch::Sender<bool>,
@@ -263,6 +264,17 @@ impl NodeDaemon {
             }
         }
 
+        // Start optional local embedded Web UI HTTP server.
+        let mut bound_web_addr = None;
+        if let Some(web_addr) = &config.web_listen_addr {
+            let (actual_web, web_task) =
+                crate::web::start_web_server(Arc::clone(&runtime), web_addr, shutdown_rx.clone())
+                    .await?;
+            bound_web_addr = Some(actual_web.clone());
+            *runtime.web_listen_addr.write().await = Some(actual_web);
+            tasks.push(web_task);
+        }
+
         // Start Unix domain socket IPC server.
         let socket_path = config.resolved_socket_path();
         let ipc_task = bind_and_serve_ipc(
@@ -278,6 +290,7 @@ impl NodeDaemon {
             actor_id: runtime.actor_id(),
             listen_addr: bound_tls_addr,
             ws_listen_addr: bound_ws_addr,
+            web_listen_addr: bound_web_addr,
             socket_path,
             runtime,
             shutdown_tx,

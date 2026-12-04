@@ -17,6 +17,7 @@ gitiverse-ci = { workspace = true }
 wire-mesh-core = { workspace = true, features = ["net", "fs", "tls", "websocket", "lan-discovery"] }
 wire-mesh-wire = { workspace = true }
 async-trait = { workspace = true }
+axum = { workspace = true }
 futures-core = { workspace = true }
 hex = { workspace = true }
 minicbor = { workspace = true }

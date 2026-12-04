@@ -1344,6 +1344,32 @@ impl RepoStore {
         Ok(out)
     }
 
+    /// Lists all persisted, verified [`CheckAttestation`]s across every commit and job for `repo_id`.
+    pub async fn list_all_attestations(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<Vec<CheckAttestation>, NodeError> {
+        let _ = self.effective_state(repo_id).await?;
+        let prefix = format!("repos/{}/checks/", repo_id.to_hex());
+        let keys = self.storage.keys(&prefix).await?;
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(raw) = self.storage.get(&key).await?
+                && let Ok(att) = CheckAttestation::decode_cbor(&raw)
+                && att.verify(&*self.identity).await.is_ok()
+            {
+                out.push(att);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.finished_at
+                .cmp(&a.finished_at)
+                .then_with(|| a.commit_oid.cmp(&b.commit_oid))
+                .then_with(|| a.job_name.cmp(&b.job_name))
+        });
+        Ok(out)
+    }
+
     /// Mints and stores a signed [`CheckAttestation`] under this node's identity.
     pub async fn attest_check(
         &self,
