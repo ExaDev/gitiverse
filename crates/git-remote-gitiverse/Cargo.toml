@@ -1,0 +1,21 @@
+[package]
+name = "git-remote-gitiverse"
+description = "Git remote helper binary for gitiverse:// repositories"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "git-remote-gitiverse"
+path = "src/main.rs"
+
+[dependencies]
+gitiverse-core = { path = "../gitiverse-core" }
+gitiverse-git = { path = "../gitiverse-git" }
+gitiverse-node = { path = "../gitiverse-node" }
+hex = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
