@@ -1,0 +1,27 @@
+[package]
+name = "gitiverse-cob"
+description = "Content-addressed Git-backed DAG CRDTs for repository governance, issues, and patches in gitiverse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gitiverse-core = { path = "../gitiverse-core" }
+gitiverse-git = { path = "../gitiverse-git" }
+wire-mesh-core = { workspace = true }
+wire-mesh-wire = { workspace = true }
+hex = { workspace = true }
+minicbor = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
