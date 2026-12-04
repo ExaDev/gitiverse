@@ -4,17 +4,20 @@ description = "Command-line interface for the gitiverse peer-to-peer Git forge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["git", "cli", "p2p", "forge", "gitiverse"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [[bin]]
 name = "gitiverse"
 path = "src/main.rs"
 
 [dependencies]
-gitiverse-core = { path = "../gitiverse-core" }
-gitiverse-ci = { path = "../gitiverse-ci" }
-gitiverse-cob = { path = "../gitiverse-cob" }
-gitiverse-node = { path = "../gitiverse-node" }
+gitiverse-core = { workspace = true }
+gitiverse-ci = { workspace = true }
+gitiverse-cob = { workspace = true }
+gitiverse-node = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }

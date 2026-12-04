@@ -4,7 +4,10 @@ description = "Core domain identities, repository manifests, signed refs, capabi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["git", "p2p", "forge", "cbor", "cryptography"]
+categories = ["cryptography", "data-structures", "encoding", "network-programming"]
 
 [dependencies]
 wire-mesh-core = { workspace = true }

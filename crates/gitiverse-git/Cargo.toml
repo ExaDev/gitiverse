@@ -4,7 +4,10 @@ description = "Git object store abstraction, packfile construction, strict quara
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["git", "packfile", "vcs", "p2p", "forge"]
+categories = ["development-tools", "filesystem", "encoding"]
 
 [dependencies]
 wire-mesh-wire = { workspace = true }

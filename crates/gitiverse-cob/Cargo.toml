@@ -4,11 +4,14 @@ description = "Content-addressed Git-backed DAG CRDTs for repository governance,
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["git", "crdt", "dag", "cob", "forge"]
+categories = ["data-structures", "development-tools", "cryptography"]
 
 [dependencies]
-gitiverse-core = { path = "../gitiverse-core" }
-gitiverse-git = { path = "../gitiverse-git" }
+gitiverse-core = { workspace = true }
+gitiverse-git = { workspace = true }
 wire-mesh-core = { workspace = true }
 wire-mesh-wire = { workspace = true }
 hex = { workspace = true }

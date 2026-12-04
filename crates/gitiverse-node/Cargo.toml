@@ -4,13 +4,16 @@ description = "Peer-to-peer daemon, wire-mesh transport/sync runtime, capability
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["git", "p2p", "daemon", "mtls", "wire-mesh"]
+categories = ["network-programming", "asynchronous", "cryptography"]
 
 [dependencies]
-gitiverse-core = { path = "../gitiverse-core" }
-gitiverse-git = { path = "../gitiverse-git" }
-gitiverse-cob = { path = "../gitiverse-cob" }
-gitiverse-ci = { path = "../gitiverse-ci" }
+gitiverse-core = { workspace = true }
+gitiverse-git = { workspace = true }
+gitiverse-cob = { workspace = true }
+gitiverse-ci = { workspace = true }
 wire-mesh-core = { workspace = true, features = ["net", "fs", "tls", "websocket", "lan-discovery"] }
 wire-mesh-wire = { workspace = true }
 async-trait = { workspace = true }
