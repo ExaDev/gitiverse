@@ -43,22 +43,35 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build binaries
-        run: cargo build --workspace --bins
+        run: cargo build --workspace --bins --locked
 
       - name: Run workspace test suite
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Validate Homebrew formula and renderer script
         run: |
+          set -euo pipefail
           ruby -c Formula/gitiverse.rb
           sh -n scripts/render-formula.sh
+          formula_version="$(sed -nE 's/^[[:space:]]*version "([^"]+)"$/\1/p' Formula/gitiverse.rb)"
+          formula_shas=()
+          while IFS= read -r sha; do
+            formula_shas+=("$sha")
+          done < <(sed -nE 's/^[[:space:]]*sha256 "([^"]+)"$/\1/p' Formula/gitiverse.rb)
+          test -n "$formula_version"
+          test "${#formula_shas[@]}" -eq 4
           tmp_formula="$(mktemp)"
           cp Formula/gitiverse.rb "$tmp_formula"
-          scripts/render-formula.sh 0.1.0 PLACEHOLDER PLACEHOLDER PLACEHOLDER PLACEHOLDER
-          cmp -s Formula/gitiverse.rb "$tmp_formula"
+          scripts/render-formula.sh "$formula_version" "${formula_shas[0]}" "${formula_shas[1]}" "${formula_shas[2]}" "${formula_shas[3]}"
+          if ! cmp -s Formula/gitiverse.rb "$tmp_formula"; then
+            cp "$tmp_formula" Formula/gitiverse.rb
+            rm -f "$tmp_formula"
+            echo "Formula/gitiverse.rb does not match scripts/render-formula.sh output" >&2
+            exit 1
+          fi
           rm -f "$tmp_formula"
 
   crates:
@@ -88,40 +101,152 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify crate metadata and workspace versions
-        run: python3 -I scripts/crate-versions.py check
+      - name: Verify crate metadata, workspace versions, and sibling constraints
+        run: |
+          set -euo pipefail
+          root_version="$(awk '
+            /^\[workspace\.package\]/ { in_wp = 1; next }
+            /^\[/ { in_wp = 0 }
+            in_wp && /^[[:space:]]*version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$root_version" ]; then
+            echo "missing [workspace.package].version in Cargo.toml" >&2
+            exit 1
+          fi
+
+          errors="$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root_version "$root_version" '
+            (["gitiverse-core", "gitiverse-git", "gitiverse-cob", "gitiverse-ci", "gitiverse-node", "gitiverse-cli", "git-remote-gitiverse"]) as $expected
+            | (.workspace_members) as $members
+            | [.packages[] | select(.id as $id | $members | index($id))] as $ws
+            | (
+                if ([$ws[].name] | sort) != ($expected | sort) then
+                  "workspace crates mismatch: got \([$ws[].name] | join(", ")), expected \($expected | join(", "))"
+                else empty end
+              ),
+              (
+                $ws[] | . as $pkg |
+                ($expected | index($pkg.name)) as $pkg_idx |
+                (if $pkg.publish == [] then "\($pkg.name): publish = false disables crates.io publishing" else empty end),
+                (if $pkg.version != $root_version then "\($pkg.name): version \($pkg.version) does not match workspace root version \($root_version)" else empty end),
+                (if ($pkg.description // "") == "" then "\($pkg.name): missing package description" else empty end),
+                (if ($pkg.license // "") == "" then "\($pkg.name): missing package license" else empty end),
+                (if ($pkg.repository // "") == "" then "\($pkg.name): missing package repository URL" else empty end),
+                (if ($pkg.homepage // "") == "" then "\($pkg.name): missing package homepage URL" else empty end),
+                (if (($pkg.keywords // []) | length) == 0 then "\($pkg.name): missing crates.io keywords" else empty end),
+                (if (($pkg.categories // []) | length) == 0 then "\($pkg.name): missing crates.io categories" else empty end),
+                (
+                  $pkg.dependencies[]
+                  | select(.kind != "dev")
+                  | . as $dep
+                  | ($expected | index($dep.name)) as $dep_idx
+                  | if $dep_idx != null then
+                      (if $dep.req != ("^" + $root_version) then "\($pkg.name): internal dependency \($dep.name) has constraint \($dep.req), expected ^\($root_version)" else empty end),
+                      (if $pkg_idx != null and ($dep_idx >= $pkg_idx) then "\($pkg.name): internal dependency \($dep.name) must precede \($pkg.name) in publish order" else empty end)
+                    elif $dep.path != null then
+                      (if ($dep.req == "" or $dep.req == "*") then "\($pkg.name): path dependency \($dep.name) is missing an explicit version requirement" else empty end)
+                    else empty end
+                )
+              )
+          ')"
+          if [ -n "$errors" ]; then
+            printf '%s\n' "$errors" >&2
+            exit 1
+          fi
+          echo "ok: 7 workspace crates verified at version $root_version"
 
       - name: List files packaged for each publishable crate
         run: |
-          set -euo pipefail
-          published=$(python3 -I scripts/crate-versions.py published)
-          mapfile -t crates <<< "$published"
-          cargo package --locked --list "${crates[@]}"
+          cargo package --locked --list \
+            -p gitiverse-core \
+            -p gitiverse-git \
+            -p gitiverse-cob \
+            -p gitiverse-ci \
+            -p gitiverse-node \
+            -p gitiverse-cli \
+            -p git-remote-gitiverse
 
-      - name: Verify crate packaging (dry-run once wire-mesh 0.1.0 is on crates.io)
+      - name: Verify crate packaging (dry-run once wire-mesh is on crates.io)
         run: |
           set -euo pipefail
-          published=$(python3 -I scripts/crate-versions.py published)
-          mapfile -t crates <<< "$published"
+          crates=(
+            -p gitiverse-core
+            -p gitiverse-git
+            -p gitiverse-cob
+            -p gitiverse-ci
+            -p gitiverse-node
+            -p gitiverse-cli
+            -p git-remote-gitiverse
+          )
+
+          locked_version() {
+            awk -v pkg="$1" '
+              /^\[\[package\]\]/ { in_pkg = 1; matched = 0; next }
+              in_pkg && /^name = / {
+                val = $0; sub(/^name = "/, "", val); sub(/".*$/, "", val)
+                if (val == pkg) matched = 1
+                next
+              }
+              in_pkg && matched && /^version = / {
+                val = $0; sub(/^version = "/, "", val); sub(/".*$/, "", val)
+                print val
+                exit
+              }
+            ' Cargo.lock
+          }
+
+          crate_version_indexed() {
+            local crate="$1"
+            local version="$2"
+            local lower len shard tmp_body http_code
+            lower="$(printf '%s' "$crate" | tr '[:upper:]' '[:lower:]')"
+            len="${#lower}"
+            if [ "$len" -le 2 ]; then
+              shard="$len/$lower"
+            elif [ "$len" -eq 3 ]; then
+              shard="3/${lower:0:1}/$lower"
+            else
+              shard="${lower:0:2}/${lower:2:2}/$lower"
+            fi
+            tmp_body="$(mktemp)"
+            http_code="$(curl -sS --retry 3 --connect-timeout 15 --max-time 30 \
+              -A "gitiverse-ci (https://github.com/ExaDev/gitiverse)" \
+              -o "$tmp_body" -w '%{http_code}' "https://index.crates.io/$shard")" || {
+              rm -f "$tmp_body"
+              echo "failed to query index.crates.io for $crate" >&2
+              exit 1
+            }
+            if [ "$http_code" = "404" ]; then
+              rm -f "$tmp_body"
+              return 1
+            elif [ "$http_code" != "200" ]; then
+              rm -f "$tmp_body"
+              echo "unexpected HTTP $http_code checking index.crates.io for $crate" >&2
+              exit 1
+            fi
+            if jq -e -s --arg v "$version" 'any(.[]; .vers == $v and ((.yanked // false) | not))' "$tmp_body" >/dev/null; then
+              rm -f "$tmp_body"
+              return 0
+            fi
+            rm -f "$tmp_body"
+            return 1
+          }
+
+          wm_core_ver="$(locked_version wire-mesh-core)"
+          wm_wire_ver="$(locked_version wire-mesh-wire)"
+          test -n "$wm_core_ver"
+          test -n "$wm_wire_ver"
+
           # `cargo publish --dry-run` builds and verifies every packaged tarball against crates.io dependencies, and generating a packaged Cargo.lock also resolves path-stripped external dependencies against the registry index.
-          # Until wire-mesh-core and wire-mesh-wire 0.1.0 exist in index.crates.io, fall back to `cargo package --locked --no-verify --exclude-lockfile` so manifest metadata, workspace inheritance, and .crate archives are still verified.
-          if python3 -I -c '
-          import json, sys, urllib.error, urllib.request
-          for name, path in [("wire-mesh-core", "wi/re/wire-mesh-core"), ("wire-mesh-wire", "wi/re/wire-mesh-wire")]:
-              req = urllib.request.Request(f"https://index.crates.io/{path}", headers={"User-Agent": "gitiverse-ci (https://github.com/ExaDev/gitiverse)"})
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as r:
-                      vers = {json.loads(line)["vers"] for line in r.read().decode().splitlines() if line.strip()}
-              except urllib.error.HTTPError as e:
-                  if e.code == 404:
-                      sys.exit(1)
-                  raise
-              if "0.1.0" not in vers:
-                  sys.exit(1)
-          '; then
+          # Until wire-mesh-core and wire-mesh-wire exist in index.crates.io at their locked versions, fall back to `cargo package --locked --no-verify --exclude-lockfile` so manifest metadata, workspace inheritance, and .crate archives are still verified.
+          if crate_version_indexed wire-mesh-core "$wm_core_ver" && crate_version_indexed wire-mesh-wire "$wm_wire_ver"; then
             cargo publish --locked --dry-run "${crates[@]}"
           else
-            echo "::notice::wire-mesh-core/wire-mesh-wire 0.1.0 not yet in index.crates.io; verifying .crate packaging with cargo package --locked --no-verify --exclude-lockfile."
+            echo "::notice::wire-mesh-core@$wm_core_ver and wire-mesh-wire@$wm_wire_ver are not both indexed on crates.io; verifying .crate packaging with cargo package --locked --no-verify --exclude-lockfile."
             cargo package --locked --no-verify --exclude-lockfile "${crates[@]}"
           fi
 
@@ -183,7 +308,7 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --target "${{ matrix.target }}" -p gitiverse-cli -p git-remote-gitiverse
+          cargo build --release --locked --target "${{ matrix.target }}" -p gitiverse-cli -p git-remote-gitiverse
 
       - name: Package release archive and SHA-256
         run: |
@@ -233,7 +358,11 @@ jobs:
         run: |
           cd artifacts
           sha256sum -c ./*.sha256
-          gh release create "$TAG" ./*.tar.gz ./*.sha256 --repo "${{ github.repository }}" --title "gitiverse $TAG" --generate-notes
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./*.tar.gz ./*.sha256 --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" ./*.tar.gz ./*.sha256 --repo "${{ github.repository }}" --title "gitiverse $TAG" --generate-notes
+          fi
 
       - name: Update Formula/gitiverse.rb and push to main
         env:
@@ -257,10 +386,11 @@ jobs:
           fi
 
   # Publishes workspace crates via crates.io OIDC trusted publishing (no stored registry token).
-  # Each crate's initial 0.1.0 release must be published once manually with an API token and configured with ExaDev/gitiverse and ci.yml as its trusted publisher before this job can publish subsequent releases.
+  # Runs after `release` so crates.io readiness or OIDC registration never blocks GitHub Release or Homebrew tap updates.
+  # Each crate's initial release must be published once manually with an API token and configured with ExaDev/gitiverse and .github/workflows/ci.yml as its trusted publisher before this job can publish subsequent releases.
   publish-crates:
     name: Publish Crates to crates.io
-    needs: [ci, crates]
+    needs: [ci, crates, release]
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     concurrency:
       group: publish-crates
@@ -293,24 +423,148 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: List crates missing from crates.io at their workspace version
+      - name: Check crates.io readiness and list unpublished crates
         id: unpublished
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          unpublished=$(python3 -I scripts/crate-versions.py unpublished)
-          if [ -n "$unpublished" ]; then
-            crates=$(printf '%s\n' "$unpublished" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
-          else
-            crates=""
+          root_version="$(awk '
+            /^\[workspace\.package\]/ { in_wp = 1; next }
+            /^\[/ { in_wp = 0 }
+            in_wp && /^[[:space:]]*version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$root_version" ]; then
+            echo "::error::Missing [workspace.package].version in Cargo.toml."
+            exit 1
           fi
-          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+          tag_version="${TAG#v}"
+          if [ "$tag_version" != "$root_version" ]; then
+            echo "::error::Tag $TAG ($tag_version) does not match Cargo.toml workspace version $root_version."
+            exit 1
+          fi
+
+          locked_version() {
+            awk -v pkg="$1" '
+              /^\[\[package\]\]/ { in_pkg = 1; matched = 0; next }
+              in_pkg && /^name = / {
+                val = $0; sub(/^name = "/, "", val); sub(/".*$/, "", val)
+                if (val == pkg) matched = 1
+                next
+              }
+              in_pkg && matched && /^version = / {
+                val = $0; sub(/^version = "/, "", val); sub(/".*$/, "", val)
+                print val
+                exit
+              }
+            ' Cargo.lock
+          }
+
+          index_shard() {
+            local crate="$1"
+            local lower len
+            lower="$(printf '%s' "$crate" | tr '[:upper:]' '[:lower:]')"
+            len="${#lower}"
+            if [ "$len" -le 2 ]; then
+              printf '%s/%s\n' "$len" "$lower"
+            elif [ "$len" -eq 3 ]; then
+              printf '3/%s/%s\n' "${lower:0:1}" "$lower"
+            else
+              printf '%s/%s/%s\n' "${lower:0:2}" "${lower:2:2}" "$lower"
+            fi
+          }
+
+          fetch_index() {
+            local crate="$1"
+            local out_file="$2"
+            local shard
+            shard="$(index_shard "$crate")"
+            INDEX_HTTP_CODE="$(curl -sS --retry 3 --connect-timeout 15 --max-time 30 \
+              -A "gitiverse-release (https://github.com/ExaDev/gitiverse)" \
+              -o "$out_file" -w '%{http_code}' "https://index.crates.io/$shard")" || {
+              echo "::error::Failed to query https://index.crates.io/$shard for $crate."
+              exit 1
+            }
+          }
+
+          tmp_body="$(mktemp)"
+          trap 'rm -f "$tmp_body"' EXIT
+
+          publish_order=(
+            gitiverse-core
+            gitiverse-git
+            gitiverse-cob
+            gitiverse-ci
+            gitiverse-node
+            gitiverse-cli
+            git-remote-gitiverse
+          )
+
+          never_published=()
+          unpublished=()
+          for crate in "${publish_order[@]}"; do
+            fetch_index "$crate" "$tmp_body"
+            if [ "$INDEX_HTTP_CODE" = "404" ]; then
+              never_published+=("$crate")
+            elif [ "$INDEX_HTTP_CODE" = "200" ]; then
+              if ! jq -e -s --arg v "$root_version" 'any(.[]; .vers == $v)' "$tmp_body" >/dev/null; then
+                unpublished+=(-p "$crate")
+              fi
+            else
+              echo "::error::Unexpected HTTP $INDEX_HTTP_CODE querying index.crates.io for $crate."
+              exit 1
+            fi
+          done
+
+          if [ "${#never_published[@]}" -eq 0 ] && [ "${#unpublished[@]}" -eq 0 ]; then
+            echo "::notice::All workspace crates at version $root_version are already published on crates.io."
+            echo "crates=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing_deps=()
+          for dep in wire-mesh-core wire-mesh-wire; do
+            dep_ver="$(locked_version "$dep")"
+            if [ -z "$dep_ver" ]; then
+              echo "::error::Missing $dep version in Cargo.lock."
+              exit 1
+            fi
+            fetch_index "$dep" "$tmp_body"
+            if [ "$INDEX_HTTP_CODE" = "404" ]; then
+              missing_deps+=("${dep}@${dep_ver}")
+            elif [ "$INDEX_HTTP_CODE" = "200" ]; then
+              if ! jq -e -s --arg v "$dep_ver" 'any(.[]; .vers == $v and ((.yanked // false) | not))' "$tmp_body" >/dev/null; then
+                missing_deps+=("${dep}@${dep_ver}")
+              fi
+            else
+              echo "::error::Unexpected HTTP $INDEX_HTTP_CODE querying index.crates.io for $dep."
+              exit 1
+            fi
+          done
+
+          if [ "${#missing_deps[@]}" -gt 0 ] || [ "${#never_published[@]}" -gt 0 ]; then
+            if [ "${#missing_deps[@]}" -gt 0 ]; then
+              echo "::error::crates.io is missing required dependency releases: ${missing_deps[*]}."
+            fi
+            if [ "${#never_published[@]}" -gt 0 ]; then
+              echo "::error::crates.io has never held: ${never_published[*]}. Publish each crate's initial release once with an API token and register ExaDev/gitiverse (.github/workflows/ci.yml) as its trusted publisher before OIDC tag publishing can run (GitHub Release and Homebrew formula are unaffected)."
+            fi
+            exit 1
+          fi
+
+          echo "crates=${unpublished[*]}" >> "$GITHUB_OUTPUT"
 
       - name: Exchange OIDC token for a crates.io publish token
         if: steps.unpublished.outputs.crates != ''
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      - name: Publish unpublished crates in topological order
+      - name: Publish unpublished crates in dependency order
         if: steps.unpublished.outputs.crates != ''
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
