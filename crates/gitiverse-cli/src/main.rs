@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gitiverse_ci::CheckStatus;
@@ -10,9 +11,10 @@ use gitiverse_core::{
     ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, MergePolicy, RepoId, RepoVisibility,
 };
 use gitiverse_node::{
-    DEFAULT_INTERACTIVE_LISTEN_ADDR, GITIVERSE_HOME_ENV, IpcPayload, IpcRequest, IpcResponse,
-    NodeConfig, NodeDaemon, NodeError, NodeRuntime, PersistentIdentity, execute_ipc_request,
-    normalize_hub_url, parse_peer_address, resolve_data_dir, send_request_home,
+    DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, GITIVERSE_HOME_ENV, IpcPayload,
+    IpcRequest, IpcResponse, NodeConfig, NodeDaemon, NodeError, NodeRuntime, PersistentIdentity,
+    execute_ipc_request, normalize_hub_url, parse_peer_address, resolve_data_dir,
+    send_request_home, start_web_server,
 };
 use serde::Serialize;
 
@@ -41,6 +43,8 @@ enum Command {
     Init(InitArgs),
     /// Manage or run the local gitiverse node daemon.
     Daemon(DaemonArgs),
+    /// Serve the embedded local Web UI and JSON API over HTTP.
+    Web(WebArgs),
     /// Show the local node ActorId, DeviceId, and public key.
     Id,
     /// Manage known peers and live wire-mesh connections.
@@ -64,6 +68,8 @@ struct InitArgs {
     #[arg(long)]
     ws_listen: Option<String>,
     #[arg(long)]
+    web_listen: Option<String>,
+    #[arg(long)]
     relay_hub: bool,
     #[arg(long = "hub")]
     hubs: Vec<String>,
@@ -79,6 +85,13 @@ struct InitArgs {
     ci_allow_local: bool,
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Args)]
+struct WebArgs {
+    /// Loopback HTTP listen address (defaults to configured web_listen_addr or 127.0.0.1:9420).
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
 }
 
 #[derive(Args)]
@@ -494,6 +507,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 data_dir: PathBuf,
                 config_file: PathBuf,
                 listen_addr: String,
+                web_listen_addr: Option<String>,
                 upstream_hubs: Vec<String>,
                 tailscale_enabled: bool,
                 lan_discovery_enabled: bool,
@@ -503,6 +517,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 data_dir,
                 config_file: config_path,
                 listen_addr: cfg.listen_addr,
+                web_listen_addr: cfg.web_listen_addr,
                 upstream_hubs: cfg.upstream_hubs,
                 tailscale_enabled: cfg.tailscale.enabled,
                 lan_discovery_enabled: cfg.lan_discovery.enabled,
@@ -513,6 +528,10 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 println!("  data_dir:      {}", out.data_dir.display());
                 println!("  config_file:   {}", out.config_file.display());
                 println!("  listen:        {}", out.listen_addr);
+                println!(
+                    "  web_listen:    {}",
+                    out.web_listen_addr.as_deref().unwrap_or("(disabled)")
+                );
                 println!(
                     "  upstream_hubs: {}",
                     if out.upstream_hubs.is_empty() {
@@ -542,6 +561,44 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 Ok(())
             }
         },
+        Command::Web(args) => {
+            let cfg = NodeConfig::load_or_default(&data_dir)?;
+            let bind_addr = args.listen.unwrap_or_else(|| {
+                cfg.web_listen_addr
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_WEB_LISTEN_ADDR.to_owned())
+            });
+            let runtime = NodeRuntime::open(cfg).await?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (bound_addr, web_task) =
+                start_web_server(Arc::clone(&runtime), &bind_addr, shutdown_rx).await?;
+            *runtime.web_listen_addr.write().await = Some(bound_addr.clone());
+
+            #[derive(Serialize)]
+            struct WebOut {
+                url: String,
+                listen_addr: String,
+                actor_id: ActorId,
+            }
+            let out = WebOut {
+                url: format!("http://{bound_addr}/"),
+                listen_addr: bound_addr.clone(),
+                actor_id: runtime.actor_id(),
+            };
+            print_result(json, &out, || {
+                println!("gitiverse Web UI listening at {}", out.url);
+                println!("  actor_id: {}", out.actor_id);
+                println!(
+                    "  note: standalone mode serves local repositories, issues, PRs, and checks; for live peer/hub sync, use `gitiverse init --web-listen {} && gitiverse daemon start`",
+                    out.listen_addr
+                );
+            });
+
+            wait_for_web_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+            let _ = web_task.await;
+            Ok(())
+        }
         Command::Id => {
             let payload = call_ipc(&data_dir, IpcRequest::Identity, true).await?;
             print_payload(json, &payload);
@@ -1123,6 +1180,9 @@ fn init_node_config(data_dir: &Path, args: &InitArgs) -> Result<NodeConfig, Node
     if args.ws_listen.is_some() {
         cfg.ws_listen_addr = args.ws_listen.clone();
     }
+    if args.web_listen.is_some() {
+        cfg.web_listen_addr = args.web_listen.clone();
+    }
     if args.relay_hub {
         cfg.enable_relay_hub = true;
     }
@@ -1239,6 +1299,9 @@ fn print_payload(json: bool, payload: &IpcPayload) {
         IpcPayload::Status(st) => {
             println!("Actor:      {}", st.actor_id);
             println!("Listen:     {}", st.listen_addrs.join(", "));
+            if let Some(web) = &st.web_listen_addr {
+                println!("Web UI:     http://{web}/");
+            }
             println!("Relay hub:  {}", st.relay_hub_enabled);
             println!("Peers:      {} direct", st.direct_peer_count);
             println!("Hubs:       {}", st.connected_hubs.join(", "));
@@ -1376,6 +1439,27 @@ fn print_payload(json: bool, payload: &IpcPayload) {
     }
 }
 
+async fn wait_for_web_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,5 +1506,27 @@ mod tests {
         };
         let isolated = init_node_config(tmp.path(), &no_hub_args).unwrap();
         assert!(isolated.upstream_hubs.is_empty());
+        assert_eq!(isolated.web_listen_addr, None);
+
+        let cli_web_init = Cli::try_parse_from([
+            "gitiverse",
+            "init",
+            "--force",
+            "--web-listen",
+            "127.0.0.1:9420",
+        ])
+        .unwrap();
+        let Command::Init(web_init_args) = cli_web_init.command else {
+            panic!("expected Init");
+        };
+        let web_cfg = init_node_config(tmp.path(), &web_init_args).unwrap();
+        assert_eq!(web_cfg.web_listen_addr.as_deref(), Some("127.0.0.1:9420"));
+
+        let cli_web =
+            Cli::try_parse_from(["gitiverse", "web", "--listen", "127.0.0.1:9499"]).unwrap();
+        let Command::Web(web_args) = cli_web.command else {
+            panic!("expected Web");
+        };
+        assert_eq!(web_args.listen.as_deref(), Some("127.0.0.1:9499"));
     }
 }
