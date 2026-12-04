@@ -250,6 +250,20 @@ jobs:
             cargo package --locked --no-verify --exclude-lockfile "${crates[@]}"
           fi
 
+  required-checks:
+    name: Required Checks
+    needs: [ci, crates]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any required job did not succeed
+        run: |
+          if [[ "${{ needs.ci.result }}" != "success" || "${{ needs.crates.result }}" != "success" ]]; then
+            echo "One or more required jobs did not succeed:"
+            echo '${{ toJSON(needs) }}'
+            exit 1
+          fi
+
   build-release:
     name: Build Release (${{ matrix.asset }})
     needs: [ci]
