@@ -1,0 +1,521 @@
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gitiverse_core::{
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, RepoAction, RepoId, scope_matches_repo,
+    verb_satisfies,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use wire_mesh_core::adapters::{FsStorage, NodeIdentity, TlsIdentity};
+use wire_mesh_core::domain::revocation::{RevocationCheck, RevocationStore};
+use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
+use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
+use wire_mesh_wire::identity::DeviceId;
+use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_wire::transport::PeerAdvert;
+use wire_mesh_wire::{decode_exact, to_vec};
+use zeroize::Zeroizing;
+
+use crate::error::NodeError;
+
+const IDENTITY_DIR_NAME: &str = "identity";
+const NODE_KEY_FILE: &str = "node.key";
+const TLS_CERT_FILE: &str = "tls.cert.der";
+const TLS_KEY_FILE: &str = "tls.key.der";
+const STORAGE_DIR_NAME: &str = "storage";
+const PEER_KEY_PREFIX: &str = "peers/";
+const TOKEN_KEY_PREFIX: &str = "tokens/";
+
+/// Persistent node cryptographic identity unifying ES256 COSE signing and ECDSA P-256 mTLS credentials under one `ActorId`.
+pub struct PersistentIdentity {
+    node: Arc<NodeIdentity>,
+    tls: TlsIdentity,
+    actor_id: ActorId,
+}
+
+impl PersistentIdentity {
+    /// Loads existing key material from `<data_dir>/identity` or generates and persists a new keypair with `0600` file permissions.
+    pub fn load_or_generate(data_dir: &Path) -> Result<Self, NodeError> {
+        let id_dir = data_dir.join(IDENTITY_DIR_NAME);
+        std::fs::create_dir_all(&id_dir)?;
+        std::fs::set_permissions(&id_dir, Permissions::from_mode(0o700))?;
+
+        let key_path = id_dir.join(NODE_KEY_FILE);
+        let cert_path = id_dir.join(TLS_CERT_FILE);
+        let tls_key_path = id_dir.join(TLS_KEY_FILE);
+
+        let (node, tls) = if key_path.exists() {
+            let raw_bytes = Zeroizing::new(std::fs::read(&key_path)?);
+            let node = NodeIdentity::from_es256_secret(&raw_bytes)?;
+            let tls = if cert_path.exists() && tls_key_path.exists() {
+                let cert_der = std::fs::read(&cert_path)?;
+                let key_pkcs8_der = std::fs::read(&tls_key_path)?;
+                let tls_loaded = TlsIdentity {
+                    cert_der,
+                    key_pkcs8_der,
+                };
+                if tls_loaded.device_id()? != *node.device_id() {
+                    let regenerated = TlsIdentity::from_p256_secret(&raw_bytes)?;
+                    write_secret_file(&tls_key_path, &regenerated.key_pkcs8_der)?;
+                    std::fs::write(&cert_path, &regenerated.cert_der)?;
+                    regenerated
+                } else {
+                    std::fs::set_permissions(&tls_key_path, Permissions::from_mode(0o600))?;
+                    tls_loaded
+                }
+            } else {
+                let regenerated = TlsIdentity::from_p256_secret(&raw_bytes)?;
+                write_secret_file(&tls_key_path, &regenerated.key_pkcs8_der)?;
+                std::fs::write(&cert_path, &regenerated.cert_der)?;
+                regenerated
+            };
+            std::fs::set_permissions(&key_path, Permissions::from_mode(0o600))?;
+            (node, tls)
+        } else {
+            let node = NodeIdentity::generate_es256();
+            let secret = node.export_secret();
+            let tls = TlsIdentity::from_p256_secret(secret.as_slice())?;
+            write_secret_file(&key_path, secret.as_slice())?;
+            write_secret_file(&tls_key_path, &tls.key_pkcs8_der)?;
+            std::fs::write(&cert_path, &tls.cert_der)?;
+            (node, tls)
+        };
+
+        let actor_id = ActorId(*node.device_id());
+        Ok(Self {
+            node: Arc::new(node),
+            tls,
+            actor_id,
+        })
+    }
+
+    #[must_use]
+    pub fn node_identity(&self) -> Arc<NodeIdentity> {
+        Arc::clone(&self.node)
+    }
+
+    #[must_use]
+    pub fn identity_port(&self) -> Arc<dyn Identity> {
+        Arc::clone(&self.node) as Arc<dyn Identity>
+    }
+
+    #[must_use]
+    pub fn tls_identity(&self) -> TlsIdentity {
+        self.tls.clone()
+    }
+
+    #[must_use]
+    pub fn actor_id(&self) -> ActorId {
+        self.actor_id
+    }
+
+    #[must_use]
+    pub fn device_id(&self) -> DeviceId {
+        *self.node.device_id()
+    }
+}
+
+fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), NodeError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut seq = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut seq);
+    let tmp_name = format!(".tmp-{}-{}", std::process::id(), hex::encode(seq));
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> Result<(), NodeError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::set_permissions(&tmp_path, Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp_path, path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Returns the `FsStorage` root directory under `data_dir`.
+#[must_use]
+pub fn storage_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORAGE_DIR_NAME)
+}
+
+/// Opens a durable [`FsStorage`] rooted under `<data_dir>/storage`.
+#[must_use]
+pub fn open_fs_storage(data_dir: &Path) -> Arc<FsStorage> {
+    Arc::new(FsStorage::new(storage_dir(data_dir)))
+}
+
+/// Known peer metadata persisted in `FsStorage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRecord {
+    pub actor_id: ActorId,
+    pub addresses: Vec<String>,
+    pub label: Option<String>,
+    pub last_seen_ms: u64,
+    #[serde(default)]
+    pub advert_cbor_hex: Option<String>,
+}
+
+/// Durable peer directory backed by [`FsStorage`].
+#[derive(Clone)]
+pub struct PeerDirectoryStore {
+    storage: Arc<dyn KeyValueStorage>,
+}
+
+impl PeerDirectoryStore {
+    #[must_use]
+    pub fn new(storage: Arc<dyn KeyValueStorage>) -> Self {
+        Self { storage }
+    }
+
+    fn key_for(actor_id: &ActorId) -> String {
+        format!("{PEER_KEY_PREFIX}{}.json", actor_id.to_hex())
+    }
+
+    /// Inserts or merges peer addresses, label, and optional verified advert.
+    pub async fn upsert_peer(
+        &self,
+        actor_id: ActorId,
+        addresses: Vec<String>,
+        label: Option<String>,
+        last_seen_ms: u64,
+        advert: Option<&PeerAdvert>,
+    ) -> Result<PeerRecord, NodeError> {
+        let existing = self.get(&actor_id).await?;
+        let mut merged_addrs = existing
+            .as_ref()
+            .map(|r| r.addresses.clone())
+            .unwrap_or_default();
+        for addr in addresses {
+            if !addr.is_empty() && !merged_addrs.contains(&addr) {
+                merged_addrs.push(addr);
+            }
+        }
+        let merged_label = label.or_else(|| existing.as_ref().and_then(|r| r.label.clone()));
+        let advert_cbor_hex = advert
+            .map(|a| hex::encode(to_vec(a)))
+            .or_else(|| existing.and_then(|r| r.advert_cbor_hex));
+
+        let record = PeerRecord {
+            actor_id,
+            addresses: merged_addrs,
+            label: merged_label,
+            last_seen_ms,
+            advert_cbor_hex,
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        self.storage.set(&Self::key_for(&actor_id), bytes).await?;
+        Ok(record)
+    }
+
+    /// Persists a verified [`PeerAdvert`] into the durable peer directory.
+    pub async fn admit_advert(&self, advert: &PeerAdvert, now_ms: u64) -> Result<(), NodeError> {
+        let actor_id = ActorId(advert.device);
+        let _ = self
+            .upsert_peer(
+                actor_id,
+                advert.addresses.clone(),
+                None,
+                now_ms,
+                Some(advert),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get(&self, actor_id: &ActorId) -> Result<Option<PeerRecord>, NodeError> {
+        let Some(raw) = self.storage.get(&Self::key_for(actor_id)).await? else {
+            return Ok(None);
+        };
+        let rec: PeerRecord = serde_json::from_slice(&raw)?;
+        Ok(Some(rec))
+    }
+
+    pub async fn list(&self) -> Result<Vec<PeerRecord>, NodeError> {
+        let keys = self.storage.keys(PEER_KEY_PREFIX).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(raw) = self.storage.get(&key).await? {
+                let rec: PeerRecord = serde_json::from_slice(&raw)?;
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn remove(&self, actor_id: &ActorId) -> Result<(), NodeError> {
+        self.storage.delete(&Self::key_for(actor_id)).await?;
+        Ok(())
+    }
+}
+
+/// Persisted capability token metadata and encoded COSE_Sign1 payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTokenRecord {
+    pub token_id_hex: String,
+    pub capability: String,
+    pub scope_kind: String,
+    pub scope_path: Option<String>,
+    pub bearer: ActorId,
+    pub issuer: ActorId,
+    pub root_issuer: ActorId,
+    pub expires: u64,
+    pub token_cbor_hex: String,
+}
+
+impl StoredTokenRecord {
+    pub fn decode_cose(&self) -> Result<CoseSign1, NodeError> {
+        let bytes = hex::decode(&self.token_cbor_hex)
+            .map_err(|err| NodeError::InvalidInput(format!("invalid stored token hex: {err}")))?;
+        Ok(decode_exact(&bytes)?)
+    }
+}
+
+/// Durable capability token store backed by [`FsStorage`].
+#[derive(Clone)]
+pub struct TokenStore {
+    storage: Arc<dyn KeyValueStorage>,
+}
+
+impl TokenStore {
+    #[must_use]
+    pub fn new(storage: Arc<dyn KeyValueStorage>) -> Self {
+        Self { storage }
+    }
+
+    fn key_for(token_id_hex: &str) -> String {
+        format!("{TOKEN_KEY_PREFIX}{token_id_hex}.json")
+    }
+
+    /// Verifies `token` against `identity`, `clock`, and `revocations`, and persists it in `FsStorage`.
+    pub async fn verify_and_store(
+        &self,
+        token: &CoseSign1,
+        identity: &dyn Identity,
+        clock: &dyn Clock,
+        revocations: &dyn RevocationCheck,
+    ) -> Result<StoredTokenRecord, NodeError> {
+        let verdict = verify_capability_token(identity, clock, revocations, token, None).await;
+        let (claims, effective_expires, root_issuer) = match verdict {
+            TokenVerdict::Valid {
+                claims,
+                effective_expires,
+                root_issuer,
+                ..
+            } => (claims, effective_expires, root_issuer),
+            TokenVerdict::Invalid(rejection) => {
+                return Err(NodeError::AccessDenied(format!(
+                    "cannot store invalid capability token: {}",
+                    rejection.reason_code()
+                )));
+            }
+        };
+
+        let token_id_hex = hex::encode(&claims.token_id);
+        let record = StoredTokenRecord {
+            token_id_hex: token_id_hex.clone(),
+            capability: claims.capability.0,
+            scope_kind: claims.scope.kind,
+            scope_path: claims.scope.path,
+            bearer: ActorId(claims.bearer),
+            issuer: ActorId(claims.issuer),
+            root_issuer: ActorId(root_issuer),
+            expires: effective_expires,
+            token_cbor_hex: hex::encode(to_vec(token)),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        self.storage
+            .set(&Self::key_for(&token_id_hex), bytes)
+            .await?;
+        Ok(record)
+    }
+
+    pub async fn list(&self) -> Result<Vec<StoredTokenRecord>, NodeError> {
+        let keys = self.storage.keys(TOKEN_KEY_PREFIX).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(raw) = self.storage.get(&key).await? {
+                let rec: StoredTokenRecord = serde_json::from_slice(&raw)?;
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get(&self, token_id_hex: &str) -> Result<Option<StoredTokenRecord>, NodeError> {
+        let Some(raw) = self.storage.get(&Self::key_for(token_id_hex)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    pub async fn remove(&self, token_id_hex: &str) -> Result<(), NodeError> {
+        self.storage.delete(&Self::key_for(token_id_hex)).await?;
+        Ok(())
+    }
+
+    /// Finds the highest-utility valid token for `(repo_id, action, bearer)` currently stored.
+    pub async fn find_best_for_repo(
+        &self,
+        repo_id: &RepoId,
+        action: RepoAction,
+        bearer: ActorId,
+        identity: &dyn Identity,
+        clock: &dyn Clock,
+        revocations: &dyn RevocationCheck,
+    ) -> Result<Option<CoseSign1>, NodeError> {
+        let records = self.list().await?;
+        let mut candidates: Vec<(u8, u64, CoseSign1)> = Vec::new();
+        for rec in records {
+            if rec.bearer != bearer {
+                continue;
+            }
+            if !verb_satisfies(&rec.capability, action) {
+                continue;
+            }
+            let Ok(cose) = rec.decode_cose() else {
+                continue;
+            };
+            let verdict = verify_capability_token(
+                identity,
+                clock,
+                revocations,
+                &cose,
+                Some(*bearer.as_device_id()),
+            )
+            .await;
+            let TokenVerdict::Valid {
+                claims,
+                effective_expires,
+                ..
+            } = verdict
+            else {
+                continue;
+            };
+            if !scope_matches_repo(&claims.scope, repo_id) {
+                continue;
+            }
+            if !verb_satisfies(&claims.capability.0, action) {
+                continue;
+            }
+            let rank = match claims.capability.0.as_str() {
+                CAP_READ => 0,
+                CAP_WRITE => 1,
+                CAP_MAINTAIN => 2,
+                CAP_CI => 3,
+                _ => 4,
+            };
+            candidates.push((rank, effective_expires, cose));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        Ok(candidates.into_iter().next().map(|(_, _, tok)| tok))
+    }
+}
+
+/// Loads a durable [`RevocationStore`] backed by `storage`, re-verifying all persisted entries.
+pub async fn load_revocation_store(
+    storage: Arc<dyn KeyValueStorage>,
+    identity: &dyn Identity,
+) -> Result<Arc<RevocationStore>, NodeError> {
+    let store = RevocationStore::load(storage, identity).await?;
+    Ok(Arc::new(store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_mesh_core::adapters::SystemClock;
+    use wire_mesh_core::domain::mint::{MintCapabilityToken, mint_capability_token};
+    use wire_mesh_wire::tokens::CapabilityVerb;
+
+    #[test]
+    fn persistent_identity_reloads_same_actor_with_0600_key_perms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = PersistentIdentity::load_or_generate(tmp.path()).unwrap();
+        let second = PersistentIdentity::load_or_generate(tmp.path()).unwrap();
+        assert_eq!(first.actor_id(), second.actor_id());
+        assert_eq!(first.tls_identity().device_id().unwrap(), first.device_id());
+
+        let key_meta = std::fs::metadata(tmp.path().join("identity/node.key")).unwrap();
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+        let tls_key_meta = std::fs::metadata(tmp.path().join("identity/tls.key.der")).unwrap();
+        assert_eq!(tls_key_meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn peer_and_token_and_revocation_stores_persist_on_fs_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer = PersistentIdentity::load_or_generate(&tmp.path().join("a")).unwrap();
+        let reader = PersistentIdentity::load_or_generate(&tmp.path().join("b")).unwrap();
+        let storage: Arc<dyn KeyValueStorage> = open_fs_storage(&tmp.path().join("b"));
+        let peers = PeerDirectoryStore::new(Arc::clone(&storage));
+        let tokens = TokenStore::new(Arc::clone(&storage));
+        let revocations = load_revocation_store(Arc::clone(&storage), &*reader.node_identity())
+            .await
+            .unwrap();
+
+        peers
+            .upsert_peer(
+                issuer.actor_id(),
+                vec!["127.0.0.1:9418".to_owned()],
+                Some("author".to_owned()),
+                1234,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(peers.list().await.unwrap().len(), 1);
+
+        let repo_id = RepoId::from_bytes([0x42; 32]);
+        let clock = SystemClock;
+        let tok = mint_capability_token(MintCapabilityToken {
+            identity: &*issuer.node_identity(),
+            clock: &clock,
+            token_id: vec![7u8; 16],
+            bearer: reader.device_id(),
+            capability: CapabilityVerb(CAP_READ.to_owned()),
+            scope: gitiverse_core::repo_scope(&repo_id),
+            expires: clock.now_unix_ms() + 60_000,
+            not_before: None,
+            delegations_remaining: Some(0),
+            parent: None,
+            conditions: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await
+        .unwrap();
+
+        tokens
+            .verify_and_store(&tok, &*reader.node_identity(), &clock, &*revocations)
+            .await
+            .unwrap();
+        let found = tokens
+            .find_best_for_repo(
+                &repo_id,
+                RepoAction::Read,
+                reader.actor_id(),
+                &*reader.node_identity(),
+                &clock,
+                &*revocations,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found, Some(tok));
+    }
+}
