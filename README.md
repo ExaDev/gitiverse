@@ -10,8 +10,8 @@ Decentralised peer-to-peer Git forge built on `wire-mesh`.
 - **`gitiverse-git`**: CLI-backed Git object and ref operations (`CliGitStore`), quarantine pack ingestion (`quarantine_ingest`), packfile building (`build_pack`), mergeability checks, diff summaries, and canonical serialisation.
 - **`gitiverse-cob`**: Signed causal DAGs stored under `refs/cobs/*` and folded into strongly eventually consistent governance (`GovernanceState`), issue (`IssueState`), and pull-request (`PatchState`) projections with maintainer quorum checks.
 - **`gitiverse-ci`**: Declarative `.gitiverse/ci.{yml,yaml,toml}` specifications, signed check attestations (`CheckAttestation`), merge-gate enforcement (`evaluate_merge_gate`), container sandbox execution (`ContainerSandbox`), and opt-in allowlisted local execution (`LocalProcessSandbox`).
-- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, and Unix domain socket IPC (`0600`).
-- **`gitiverse-cli` (`gitiverse`)**: CLI client for initialising nodes, managing the background daemon, adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks.
+- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI, and Unix domain socket IPC (`0600`).
+- **`gitiverse-cli` (`gitiverse`)**: CLI client for initialising nodes, managing the background daemon, launching the local Web UI (`gitiverse web`), adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks.
 - **`git-remote-gitiverse`**: Standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
 
 ## Installation
@@ -80,6 +80,19 @@ When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev
 git clone gitiverse://<repo-id>
 # Or connect to an explicit peer address first:
 gitiverse peer connect 127.0.0.1:9418
+```
+
+### Local Web UI
+
+To browse repositories, inspect commits and diffs, manage issues and pull requests, view signed CI check attestations, and administer peers and tokens in a browser, launch the embedded pure-Rust Web UI alongside the live daemon (sharing live peer/hub sync state) or standalone:
+
+```sh
+# Start the Web UI inside the live daemon so peer/hub sync stays active:
+gitiverse init --web-listen 127.0.0.1:9420
+gitiverse daemon start
+
+# Or serve local repositories, issues, PRs, and checks standalone:
+gitiverse web --listen 127.0.0.1:9420
 ```
 
 ## Building and Testing from Source
