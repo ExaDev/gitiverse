@@ -37,7 +37,12 @@ pub async fn is_ancestor(
 ) -> Result<bool, GitError> {
     let output = run_git_bytes(
         repo_dir,
-        &["merge-base", "--is-ancestor", ancestor.as_str(), descendant.as_str()],
+        &[
+            "merge-base",
+            "--is-ancestor",
+            ancestor.as_str(),
+            descendant.as_str(),
+        ],
         None,
         &[],
     )
@@ -99,7 +104,11 @@ pub async fn check_mergeable(
 }
 
 /// Computes a structured per-file diff summary between `base` and `head`.
-pub async fn diff_summary(repo_dir: &Path, base: &Oid, head: &Oid) -> Result<DiffSummary, GitError> {
+pub async fn diff_summary(
+    repo_dir: &Path,
+    base: &Oid,
+    head: &Oid,
+) -> Result<DiffSummary, GitError> {
     let output = run_git_bytes(
         repo_dir,
         &[
@@ -226,12 +235,19 @@ mod tests {
         .await;
 
         assert!(is_ancestor(dir.path(), &base, &ours_clean).await.unwrap());
-        assert!(!is_ancestor(dir.path(), &ours_clean, &theirs_clean).await.unwrap());
+        assert!(
+            !is_ancestor(dir.path(), &ours_clean, &theirs_clean)
+                .await
+                .unwrap()
+        );
 
         let clean = check_mergeable(dir.path(), &ours_clean, &theirs_clean)
             .await
             .unwrap();
-        assert!(matches!(clean, MergeCheckResult::Clean { .. }), "got {clean:?}");
+        assert!(
+            matches!(clean, MergeCheckResult::Clean { .. }),
+            "got {clean:?}"
+        );
 
         let conflict = check_mergeable(dir.path(), &ours_clean, &theirs_conflict)
             .await
@@ -243,7 +259,9 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
 
-        let summary = diff_summary(dir.path(), &base, &theirs_clean).await.unwrap();
+        let summary = diff_summary(dir.path(), &base, &theirs_clean)
+            .await
+            .unwrap();
         assert_eq!(summary.total_additions, 2);
         assert_eq!(summary.total_deletions, 0);
         assert_eq!(summary.files.len(), 2);

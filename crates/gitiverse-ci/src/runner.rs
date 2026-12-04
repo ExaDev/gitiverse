@@ -11,9 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use wire_mesh_core::ports::{Clock, Identity};
 
-use crate::attestation::{
-    AttestationError, CheckAttestation, CheckStatus, NewCheckAttestation,
-};
+use crate::attestation::{AttestationError, CheckAttestation, CheckStatus, NewCheckAttestation};
 use crate::spec::JobSpec;
 
 const SAFE_LOCAL_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";

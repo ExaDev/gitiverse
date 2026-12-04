@@ -239,7 +239,9 @@ impl GitiverseRequest {
         let expected_cap = req.capability_verb();
         let presented = command.verb.0.as_str();
         let valid = match req.required_action() {
-            RepoAction::Read => matches!(presented, CAP_READ | CAP_WRITE | crate::ids::CAP_MAINTAIN),
+            RepoAction::Read => {
+                matches!(presented, CAP_READ | CAP_WRITE | crate::ids::CAP_MAINTAIN)
+            }
             RepoAction::Write => matches!(presented, CAP_WRITE | crate::ids::CAP_MAINTAIN),
             RepoAction::Maintain => presented == crate::ids::CAP_MAINTAIN,
             RepoAction::Ci => presented == expected_cap,
@@ -367,9 +369,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             "have-tips" => strict::set_once(&mut have_tips, decode_text_array(d)?)?,
             "ops-cbor" => strict::set_once(&mut ops_cbor, decode_bytes_array(d)?)?,
             "commit-oid" => strict::set_once(&mut commit_oid, strict::text_value(d)?)?,
-            "attestation-cbor" => {
-                strict::set_once(&mut attestation_cbor, strict::bytes_value(d)?)?
-            }
+            "attestation-cbor" => strict::set_once(&mut attestation_cbor, strict::bytes_value(d)?)?,
             other => return Err(DecodeError::UnknownKey(other.to_owned())),
         }
     }
@@ -747,9 +747,7 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
                 strict::set_once(&mut visibility, RepoVisibility::from_wire(&raw)?)?;
             }
             "founder" => strict::set_once(&mut founder, ActorId(decode_device_id(d)?))?,
-            "merge-policy" => {
-                strict::set_once(&mut merge_policy, MergePolicy::decode_strict(d)?)?
-            }
+            "merge-policy" => strict::set_once(&mut merge_policy, MergePolicy::decode_strict(d)?)?,
             "maintainers" => {
                 let count = d
                     .array()
@@ -898,8 +896,7 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("accepted", &accepted)?;
             Ok(GitiverseResponse::PackPush {
                 repo_id,
-                accepted_refs: accepted_refs
-                    .ok_or(DecodeError::MissingField("accepted-refs"))?,
+                accepted_refs: accepted_refs.ok_or(DecodeError::MissingField("accepted-refs"))?,
             })
         }
         VERB_COB_SYNC => {
@@ -1026,8 +1023,8 @@ fn decode_text_array(d: &mut Decoder<'_>) -> Result<Vec<String>, DecodeError> {
         .array()
         .map_err(DecodeError::from_minicbor)?
         .ok_or(DecodeError::IndefiniteLength)?;
-    let cap = usize::try_from(count)
-        .map_err(|_| DecodeError::Constraint("text array exceeds usize"))?;
+    let cap =
+        usize::try_from(count).map_err(|_| DecodeError::Constraint("text array exceeds usize"))?;
     let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
         out.push(strict::text_value(d)?);
@@ -1040,8 +1037,8 @@ fn decode_bytes_array(d: &mut Decoder<'_>) -> Result<Vec<Vec<u8>>, DecodeError> 
         .array()
         .map_err(DecodeError::from_minicbor)?
         .ok_or(DecodeError::IndefiniteLength)?;
-    let cap = usize::try_from(count)
-        .map_err(|_| DecodeError::Constraint("bytes array exceeds usize"))?;
+    let cap =
+        usize::try_from(count).map_err(|_| DecodeError::Constraint("bytes array exceeds usize"))?;
     let mut out = Vec::with_capacity(cap);
     for _ in 0..count {
         out.push(strict::bytes_value(d)?);
@@ -1073,7 +1070,9 @@ fn decode_text_map(d: &mut Decoder<'_>) -> Result<BTreeMap<String, String>, Deco
     Ok(out)
 }
 
-fn string_map_from_cbor(map: CanonicalMap<CborValue, CborValue>) -> CanonicalMap<String, CborValue> {
+fn string_map_from_cbor(
+    map: CanonicalMap<CborValue, CborValue>,
+) -> CanonicalMap<String, CborValue> {
     let mut out = CanonicalMap::new();
     for (k, v) in map {
         if let CborValue::Text(key) = k {

@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use crate::store::{
-    CliGitStore, GitError, GitStore, Oid, run_git_bytes, validate_ref_name,
-};
+use crate::store::{CliGitStore, GitError, GitStore, Oid, run_git_bytes, validate_ref_name};
 
 /// Compare-and-swap reference update specification passed to [`quarantine_ingest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,7 +11,11 @@ pub struct RefUpdateSpec {
 }
 
 /// Builds a thin delta packfile containing objects reachable from `wants` and not reachable from `haves`.
-pub async fn build_pack(repo_dir: &Path, wants: &[Oid], haves: &[Oid]) -> Result<Vec<u8>, GitError> {
+pub async fn build_pack(
+    repo_dir: &Path,
+    wants: &[Oid],
+    haves: &[Oid],
+) -> Result<Vec<u8>, GitError> {
     if wants.is_empty() {
         return Err(GitError::InvalidInput(
             "pack build requires at least one want OID".to_owned(),
@@ -56,6 +58,25 @@ pub async fn quarantine_ingest(
     pack_bytes: &[u8],
     updates: &[RefUpdateSpec],
 ) -> Result<Vec<String>, GitError> {
+    quarantine_ingest_inner(repo_dir, pack_bytes, updates, true).await
+}
+
+/// Strictly verifies `pack_bytes` inside an isolated quarantine object directory via `index-pack --strict` and promotes the resulting packfile without running repository-wide `fsck` (safe for freshly initialised `git clone` directories whose `HEAD` temporarily points to `refs/heads/.invalid`).
+pub async fn quarantine_index_pack(repo_dir: &Path, pack_bytes: &[u8]) -> Result<(), GitError> {
+    if pack_bytes.is_empty() {
+        return Ok(());
+    }
+    let _ = quarantine_ingest_inner(repo_dir, pack_bytes, &[], false).await?;
+    Ok(())
+}
+
+/// Ingests `pack_bytes` into an isolated quarantine object directory, runs strict `index-pack` (and `fsck --strict` when `run_repo_fsck` is true), and promotes verified packfiles into `objects/pack`.
+async fn quarantine_ingest_inner(
+    repo_dir: &Path,
+    pack_bytes: &[u8],
+    updates: &[RefUpdateSpec],
+    run_repo_fsck: bool,
+) -> Result<Vec<String>, GitError> {
     for update in updates {
         validate_ref_name(&update.ref_name)?;
     }
@@ -91,18 +112,20 @@ pub async fn quarantine_ingest(
             )));
         }
 
-        let fsck_out = run_git_bytes(
-            repo_dir,
-            &["fsck", "--strict", "--no-dangling"],
-            None,
-            &env_vars,
-        )
-        .await?;
-        if !fsck_out.status.success() {
-            return Err(GitError::VerificationFailed(format!(
-                "fsck --strict failed: {}",
-                String::from_utf8_lossy(&fsck_out.stderr).trim()
-            )));
+        if run_repo_fsck {
+            let fsck_out = run_git_bytes(
+                repo_dir,
+                &["fsck", "--strict", "--no-dangling"],
+                None,
+                &env_vars,
+            )
+            .await?;
+            if !fsck_out.status.success() {
+                return Err(GitError::VerificationFailed(format!(
+                    "fsck --strict failed: {}",
+                    String::from_utf8_lossy(&fsck_out.stderr).trim()
+                )));
+            }
         }
     }
 
@@ -174,10 +197,18 @@ pub async fn quarantine_ingest(
                     ));
                 }
                 (Some(new_oid), None) => {
-                    batch.push_str(&format!("create {} {}\n", update.ref_name, new_oid.as_str()));
+                    batch.push_str(&format!(
+                        "create {} {}\n",
+                        update.ref_name,
+                        new_oid.as_str()
+                    ));
                 }
                 (None, Some(old_oid)) => {
-                    batch.push_str(&format!("delete {} {}\n", update.ref_name, old_oid.as_str()));
+                    batch.push_str(&format!(
+                        "delete {} {}\n",
+                        update.ref_name,
+                        old_oid.as_str()
+                    ));
                 }
                 (None, None) => {
                     batch.push_str(&format!("delete {}\n", update.ref_name));
@@ -185,8 +216,13 @@ pub async fn quarantine_ingest(
             }
         }
 
-        let ref_out =
-            run_git_bytes(repo_dir, &["update-ref", "--stdin"], Some(batch.as_bytes()), &[]).await?;
+        let ref_out = run_git_bytes(
+            repo_dir,
+            &["update-ref", "--stdin"],
+            Some(batch.as_bytes()),
+            &[],
+        )
+        .await?;
         if !ref_out.status.success() {
             let stderr = String::from_utf8_lossy(&ref_out.stderr).into_owned();
             if stderr.contains("cannot lock ref")
@@ -305,7 +341,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, GitError::VerificationFailed(_)), "got {err:?}");
+        assert!(
+            matches!(err, GitError::VerificationFailed(_)),
+            "got {err:?}"
+        );
         assert_eq!(dst.resolve_ref("refs/heads/main").await.unwrap(), None);
 
         // Missing parent commit (thin pack built against c1 pushed into empty dst without c1).

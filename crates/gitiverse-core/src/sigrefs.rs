@@ -38,9 +38,11 @@ pub fn validate_ref_entry(ref_name: &str, oid: &str) -> Result<(), SigRefsError>
         || ref_name.contains("//")
         || ref_name.contains("..")
         || ref_name.ends_with(".lock")
-        || ref_name
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || ref_name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
     {
         return Err(SigRefsError::InvalidRef(format!(
             "invalid ref name {ref_name:?}"

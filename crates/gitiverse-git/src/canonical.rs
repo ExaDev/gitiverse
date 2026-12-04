@@ -16,7 +16,9 @@ pub enum CanonicalError {
 
 fn canonicalise_json_value(value: Value) -> Value {
     match value {
-        Value::Array(items) => Value::Array(items.into_iter().map(canonicalise_json_value).collect()),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(canonicalise_json_value).collect())
+        }
         Value::Object(map) => {
             let mut entries: Vec<(String, Value)> = map
                 .into_iter()

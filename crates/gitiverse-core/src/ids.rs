@@ -54,12 +54,13 @@ fn parse_lowercase_hex_32(s: &str) -> Result<[u8; ID_BYTE_LEN], IdParseError> {
         return Err(IdParseError::InvalidHex);
     }
     let decoded = hex::decode(s).map_err(|_| IdParseError::InvalidHex)?;
-    let arr: [u8; ID_BYTE_LEN] = decoded
-        .try_into()
-        .map_err(|v: Vec<u8>| IdParseError::InvalidHexLength {
-            expected: ID_HEX_LEN,
-            found: v.len() * 2,
-        })?;
+    let arr: [u8; ID_BYTE_LEN] =
+        decoded
+            .try_into()
+            .map_err(|v: Vec<u8>| IdParseError::InvalidHexLength {
+                expected: ID_HEX_LEN,
+                found: v.len() * 2,
+            })?;
     Ok(arr)
 }
 
@@ -147,11 +148,14 @@ impl Decode<'_, ()> for RepoId {
 
 pub(crate) fn decode_repo_id(d: &mut Decoder<'_>) -> Result<RepoId, DecodeError> {
     let bytes = strict::bytes_value(d)?;
-    let arr: [u8; ID_BYTE_LEN] = bytes.try_into().map_err(|v: Vec<u8>| DecodeError::InvalidLength {
-        field: "repo-id",
-        expected: ID_BYTE_LEN,
-        found: v.len(),
-    })?;
+    let arr: [u8; ID_BYTE_LEN] =
+        bytes
+            .try_into()
+            .map_err(|v: Vec<u8>| DecodeError::InvalidLength {
+                field: "repo-id",
+                expected: ID_BYTE_LEN,
+                found: v.len(),
+            })?;
     Ok(RepoId(arr))
 }
 
@@ -307,9 +311,7 @@ pub mod serde_identity_key {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(serde::de::Error::custom(
-                "public_key must be lowercase hex",
-            ));
+            return Err(serde::de::Error::custom("public_key must be lowercase hex"));
         }
         let public_key = hex::decode(repr.public_key).map_err(serde::de::Error::custom)?;
         Ok(IdentityKey {

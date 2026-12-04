@@ -43,8 +43,8 @@ impl GovernanceState {
         dag: &Dag<GovernanceAction>,
         expected_founder: Option<ActorId>,
     ) -> Result<Self, CobError> {
-        let state: Option<GovernanceState> = dag.fold(None, |acc, op_id, op, _ancestors| {
-            match &op.payload {
+        let state: Option<GovernanceState> =
+            dag.fold(None, |acc, op_id, op, _ancestors| match &op.payload {
                 GovernanceAction::Init {
                     founder,
                     visibility,
@@ -132,8 +132,7 @@ impl GovernanceState {
                     st.merge_policy = policy.clone();
                     Ok(())
                 }
-            }
-        })?;
+            })?;
 
         state.ok_or_else(|| CobError::InvalidOp("empty governance DAG".to_owned()))
     }

@@ -141,8 +141,7 @@ impl MergePolicy {
         }
         Ok(MergePolicy {
             quorum: quorum.ok_or(DecodeError::MissingField("quorum"))?,
-            required_checks: required_checks
-                .ok_or(DecodeError::MissingField("required-checks"))?,
+            required_checks: required_checks.ok_or(DecodeError::MissingField("required-checks"))?,
             require_signed_refs: require_signed_refs
                 .ok_or(DecodeError::MissingField("require-signed-refs"))?,
         })
@@ -192,7 +191,9 @@ pub fn validate_repo_name(name: &str) -> Result<(), RepoError> {
         ));
     }
     if name == "." || name == ".." {
-        return Err(RepoError::InvalidName("repository name must not be '.' or '..'"));
+        return Err(RepoError::InvalidName(
+            "repository name must not be '.' or '..'",
+        ));
     }
     if name
         .chars()
@@ -409,9 +410,7 @@ fn decode_repo_manifest(d: &mut Decoder<'_>) -> Result<RepoManifest, DecodeError
             "founder" => strict::set_once(&mut founder, ActorId(decode_device_id(d)?))?,
             "founder-key" => strict::set_once(&mut founder_key, decode_identity_key(d)?)?,
             "created-at" => strict::set_once(&mut created_at, strict::uint_value(d)?)?,
-            "merge-policy" => {
-                strict::set_once(&mut merge_policy, MergePolicy::decode_strict(d)?)?
-            }
+            "merge-policy" => strict::set_once(&mut merge_policy, MergePolicy::decode_strict(d)?)?,
             "maintainers" => {
                 let count = d
                     .array()
@@ -552,9 +551,21 @@ mod tests {
     async fn derive_repo_id_is_deterministic_and_distinct() {
         let a = ActorId::from_bytes([1; 32]);
         let b = ActorId::from_bytes([2; 32]);
-        assert_eq!(derive_repo_id(&a, "repo", 10), derive_repo_id(&a, "repo", 10));
-        assert_ne!(derive_repo_id(&a, "repo", 10), derive_repo_id(&b, "repo", 10));
-        assert_ne!(derive_repo_id(&a, "repo", 10), derive_repo_id(&a, "repo2", 10));
-        assert_ne!(derive_repo_id(&a, "repo", 10), derive_repo_id(&a, "repo", 11));
+        assert_eq!(
+            derive_repo_id(&a, "repo", 10),
+            derive_repo_id(&a, "repo", 10)
+        );
+        assert_ne!(
+            derive_repo_id(&a, "repo", 10),
+            derive_repo_id(&b, "repo", 10)
+        );
+        assert_ne!(
+            derive_repo_id(&a, "repo", 10),
+            derive_repo_id(&a, "repo2", 10)
+        );
+        assert_ne!(
+            derive_repo_id(&a, "repo", 10),
+            derive_repo_id(&a, "repo", 11)
+        );
     }
 }

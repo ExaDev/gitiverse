@@ -43,7 +43,9 @@ pub enum CobError {
     InvalidOp(String),
     #[error("missing causal parent {parent} referenced by operation {op_id}")]
     MissingParent { op_id: OpId, parent: OpId },
-    #[error("invalid lamport clock on operation {op_id}: {lamport} must exceed parent lamport {parent_lamport}")]
+    #[error(
+        "invalid lamport clock on operation {op_id}: {lamport} must exceed parent lamport {parent_lamport}"
+    )]
     InvalidLamport {
         op_id: OpId,
         lamport: u64,
@@ -141,15 +143,13 @@ impl Decode<'_, ()> for OpId {
     ) -> Result<Self, wire_mesh_wire::minicbor::decode::Error> {
         let bytes =
             strict::bytes_value(d).map_err(wire_mesh_wire::minicbor::decode::Error::custom)?;
-        let arr: [u8; OP_ID_BYTE_LEN] = bytes
-            .try_into()
-            .map_err(|v: Vec<u8>| {
-                wire_mesh_wire::minicbor::decode::Error::custom(DecodeError::InvalidLength {
-                    field: "op-id",
-                    expected: OP_ID_BYTE_LEN,
-                    found: v.len(),
-                })
-            })?;
+        let arr: [u8; OP_ID_BYTE_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
+            wire_mesh_wire::minicbor::decode::Error::custom(DecodeError::InvalidLength {
+                field: "op-id",
+                expected: OP_ID_BYTE_LEN,
+                found: v.len(),
+            })
+        })?;
         Ok(Self(arr))
     }
 }
@@ -376,9 +376,7 @@ impl<T: Serialize> Dag<T> {
         expected_repo_id: Option<&RepoId>,
         expected_kind: Option<&str>,
     ) -> Result<OpId, CobError> {
-        let id = op
-            .verify(identity, expected_repo_id, expected_kind)
-            .await?;
+        let id = op.verify(identity, expected_repo_id, expected_kind).await?;
         self.ops.entry(id).or_insert(op);
         Ok(id)
     }

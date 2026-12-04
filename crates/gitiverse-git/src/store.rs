@@ -448,8 +448,7 @@ impl GitStore for CliGitStore {
 
     async fn object_exists(&self, oid: &Oid) -> Result<bool, GitError> {
         let target = format!("{}^{{object}}", oid.as_str());
-        let output =
-            run_git_bytes(&self.repo_dir, &["cat-file", "-e", &target], None, &[]).await?;
+        let output = run_git_bytes(&self.repo_dir, &["cat-file", "-e", &target], None, &[]).await?;
         if output.status.success() {
             Ok(true)
         } else if output.status.code() == Some(1) {
@@ -541,7 +540,10 @@ pub(crate) mod test_helpers {
             .arg(work.path());
         assert!(init.output().await.unwrap().status.success());
 
-        for (k, v) in [("user.name", "Tester"), ("user.email", "tester@example.com")] {
+        for (k, v) in [
+            ("user.name", "Tester"),
+            ("user.email", "tester@example.com"),
+        ] {
             let out = run_git_bytes(work.path(), &["config", k, v], None, &[])
                 .await
                 .unwrap();

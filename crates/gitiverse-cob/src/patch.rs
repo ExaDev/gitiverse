@@ -136,8 +136,8 @@ struct PatchAccum {
 impl PatchState {
     /// Resolves a patch DAG into a deterministic [`PatchState`].
     pub fn from_dag(dag: &Dag<PatchAction>) -> Result<Self, CobError> {
-        let accum: Option<PatchAccum> = dag.fold(None, |state, op_id, op, _ancestors| {
-            match &op.payload {
+        let accum: Option<PatchAccum> =
+            dag.fold(None, |state, op_id, op, _ancestors| match &op.payload {
                 PatchAction::Propose {
                     title,
                     description,
@@ -282,8 +282,7 @@ impl PatchState {
                     acc.updated_at = acc.updated_at.max(op.timestamp);
                     Ok(())
                 }
-            }
-        })?;
+            })?;
 
         let acc = accum.ok_or_else(|| CobError::InvalidOp("empty patch DAG".to_owned()))?;
         Ok(PatchState {

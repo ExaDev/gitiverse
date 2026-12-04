@@ -225,16 +225,22 @@ fn decode_attestation(d: &mut Decoder<'_>) -> Result<CheckAttestation, DecodeErr
 
     while let Some(key) = map.next_key(d)? {
         match key {
-            "repo-id" => strict::set_once(&mut repo_id, RepoId::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?)?,
+            "repo-id" => strict::set_once(
+                &mut repo_id,
+                RepoId::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?,
+            )?,
             "commit-oid" => strict::set_once(&mut commit_oid, strict::text_value(d)?)?,
             "job-name" => strict::set_once(&mut job_name, strict::text_value(d)?)?,
             "spec-digest" => {
                 let bytes = strict::bytes_value(d)?;
-                let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| DecodeError::InvalidLength {
-                    field: "spec-digest",
-                    expected: 32,
-                    found: v.len(),
-                })?;
+                let arr: [u8; 32] =
+                    bytes
+                        .try_into()
+                        .map_err(|v: Vec<u8>| DecodeError::InvalidLength {
+                            field: "spec-digest",
+                            expected: 32,
+                            found: v.len(),
+                        })?;
                 strict::set_once(&mut spec_digest, arr)?;
             }
             "status" => {
@@ -243,16 +249,25 @@ fn decode_attestation(d: &mut Decoder<'_>) -> Result<CheckAttestation, DecodeErr
             }
             "log-digest" => {
                 let bytes = strict::bytes_value(d)?;
-                let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| DecodeError::InvalidLength {
-                    field: "log-digest",
-                    expected: 32,
-                    found: v.len(),
-                })?;
+                let arr: [u8; 32] =
+                    bytes
+                        .try_into()
+                        .map_err(|v: Vec<u8>| DecodeError::InvalidLength {
+                            field: "log-digest",
+                            expected: 32,
+                            found: v.len(),
+                        })?;
                 strict::set_once(&mut log_digest, arr)?;
             }
             "finished-at" => strict::set_once(&mut finished_at, strict::uint_value(d)?)?,
-            "runner-id" => strict::set_once(&mut runner_id, ActorId::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?)?,
-            "runner-key" => strict::set_once(&mut runner_key, IdentityKey::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?)?,
+            "runner-id" => strict::set_once(
+                &mut runner_id,
+                ActorId::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?,
+            )?,
+            "runner-key" => strict::set_once(
+                &mut runner_key,
+                IdentityKey::decode(d, &mut ()).map_err(DecodeError::from_minicbor)?,
+            )?,
             "signature" => strict::set_once(&mut signature, strict::bytes_value(d)?)?,
             other => return Err(DecodeError::UnknownKey(other.to_owned())),
         }

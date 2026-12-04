@@ -374,7 +374,10 @@ mod tests {
         let entry = mint_revocation_entry(&founder, token_id.clone(), NOW)
             .await
             .unwrap();
-        revocations.verify_and_insert(&entry, &founder).await.unwrap();
+        revocations
+            .verify_and_insert(&entry, &founder)
+            .await
+            .unwrap();
         let ctx_revoked = AccessContext {
             repo_id,
             visibility: RepoVisibility::Private,
@@ -384,8 +387,13 @@ mod tests {
             revocations: &revocations,
         };
         assert!(matches!(
-            evaluate_access(&ctx_revoked, RepoAction::Ci, Some(worker_id), Some(&valid_tok))
-                .await,
+            evaluate_access(
+                &ctx_revoked,
+                RepoAction::Ci,
+                Some(worker_id),
+                Some(&valid_tok)
+            )
+            .await,
             AccessDecision::Deny(AccessDenial::TokenRejected(TokenRejection::Revoked { .. }))
         ));
     }
