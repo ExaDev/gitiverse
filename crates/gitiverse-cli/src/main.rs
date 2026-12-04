@@ -10,8 +10,9 @@ use gitiverse_core::{
     ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, MergePolicy, RepoId, RepoVisibility,
 };
 use gitiverse_node::{
-    GITIVERSE_HOME_ENV, IpcPayload, IpcRequest, IpcResponse, NodeConfig, NodeDaemon, NodeError,
-    NodeRuntime, PersistentIdentity, execute_ipc_request, resolve_data_dir, send_request_home,
+    DEFAULT_INTERACTIVE_LISTEN_ADDR, GITIVERSE_HOME_ENV, IpcPayload, IpcRequest, IpcResponse,
+    NodeConfig, NodeDaemon, NodeError, NodeRuntime, PersistentIdentity, execute_ipc_request,
+    normalize_hub_url, parse_peer_address, resolve_data_dir, send_request_home,
 };
 use serde::Serialize;
 
@@ -58,7 +59,7 @@ enum Command {
 
 #[derive(Args)]
 struct InitArgs {
-    #[arg(long, default_value = "127.0.0.1:9418")]
+    #[arg(long, default_value = DEFAULT_INTERACTIVE_LISTEN_ADDR)]
     listen: String,
     #[arg(long)]
     ws_listen: Option<String>,
@@ -66,6 +67,12 @@ struct InitArgs {
     relay_hub: bool,
     #[arg(long = "hub")]
     hubs: Vec<String>,
+    #[arg(long)]
+    no_hub: bool,
+    #[arg(long)]
+    no_tailscale: bool,
+    #[arg(long)]
+    no_lan: bool,
     #[arg(long)]
     ci: bool,
     #[arg(long)]
@@ -479,45 +486,43 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             std::fs::create_dir_all(&data_dir)?;
             let id = PersistentIdentity::load_or_generate(&data_dir)?;
             let config_path = NodeConfig::config_file_path(&data_dir);
-            let mut cfg = if args.force || !config_path.exists() {
-                NodeConfig::with_data_dir(&data_dir)
-            } else {
-                NodeConfig::load_or_default(&data_dir)?
-            };
-            cfg.listen_addr = args.listen;
-            if args.ws_listen.is_some() {
-                cfg.ws_listen_addr = args.ws_listen;
-            }
-            if args.relay_hub {
-                cfg.enable_relay_hub = true;
-            }
-            if !args.hubs.is_empty() {
-                cfg.upstream_hubs = args.hubs;
-            }
-            if args.ci {
-                cfg.ci.enabled = true;
-            }
-            if args.ci_allow_local {
-                cfg.ci.allow_local_process = true;
-            }
-            cfg.save()?;
+            let cfg = init_node_config(&data_dir, &args)?;
 
             #[derive(Serialize)]
             struct InitOut {
                 actor_id: ActorId,
                 data_dir: PathBuf,
                 config_file: PathBuf,
+                listen_addr: String,
+                upstream_hubs: Vec<String>,
+                tailscale_enabled: bool,
+                lan_discovery_enabled: bool,
             }
             let out = InitOut {
                 actor_id: id.actor_id(),
                 data_dir,
                 config_file: config_path,
+                listen_addr: cfg.listen_addr,
+                upstream_hubs: cfg.upstream_hubs,
+                tailscale_enabled: cfg.tailscale.enabled,
+                lan_discovery_enabled: cfg.lan_discovery.enabled,
             };
             print_result(json, &out, || {
                 println!("Initialised gitiverse node");
-                println!("  actor_id:    {}", out.actor_id);
-                println!("  data_dir:    {}", out.data_dir.display());
-                println!("  config_file: {}", out.config_file.display());
+                println!("  actor_id:      {}", out.actor_id);
+                println!("  data_dir:      {}", out.data_dir.display());
+                println!("  config_file:   {}", out.config_file.display());
+                println!("  listen:        {}", out.listen_addr);
+                println!(
+                    "  upstream_hubs: {}",
+                    if out.upstream_hubs.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        out.upstream_hubs.join(", ")
+                    }
+                );
+                println!("  tailscale:     {}", out.tailscale_enabled);
+                println!("  lan_discovery: {}", out.lan_discovery_enabled);
             });
             Ok(())
         }
@@ -1107,6 +1112,57 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
     }
 }
 
+fn init_node_config(data_dir: &Path, args: &InitArgs) -> Result<NodeConfig, NodeError> {
+    let config_path = NodeConfig::config_file_path(data_dir);
+    let mut cfg = if args.force || !config_path.exists() {
+        NodeConfig::interactive_defaults(data_dir)
+    } else {
+        NodeConfig::load_or_default(data_dir)?
+    };
+    cfg.listen_addr = args.listen.clone();
+    if args.ws_listen.is_some() {
+        cfg.ws_listen_addr = args.ws_listen.clone();
+    }
+    if args.relay_hub {
+        cfg.enable_relay_hub = true;
+    }
+    if args.no_hub {
+        cfg.upstream_hubs.clear();
+    }
+    if !args.hubs.is_empty() {
+        let mut normalized = Vec::new();
+        for raw in &args.hubs {
+            let (clean, expected) = parse_peer_address(raw);
+            let norm = normalize_hub_url(&clean);
+            if norm.is_empty() {
+                continue;
+            }
+            let entry = match expected {
+                Some(actor) => format!("{actor}@{norm}"),
+                None => norm,
+            };
+            if !normalized.contains(&entry) {
+                normalized.push(entry);
+            }
+        }
+        cfg.upstream_hubs = normalized;
+    }
+    if args.no_tailscale {
+        cfg.tailscale.enabled = false;
+    }
+    if args.no_lan {
+        cfg.lan_discovery.enabled = false;
+    }
+    if args.ci {
+        cfg.ci.enabled = true;
+    }
+    if args.ci_allow_local {
+        cfg.ci.allow_local_process = true;
+    }
+    cfg.save()?;
+    Ok(cfg)
+}
+
 async fn call_ipc(
     data_dir: &Path,
     req: IpcRequest,
@@ -1317,5 +1373,54 @@ fn print_payload(json: bool, payload: &IpcPayload) {
                 a.job_name, a.status, a.commit_oid
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitiverse_node::DEFAULT_PUBLIC_HUB;
+
+    #[test]
+    fn init_uses_interactive_defaults_and_normalises_hubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = Cli::try_parse_from(["gitiverse", "init"]).unwrap();
+        let Command::Init(args) = cli.command else {
+            panic!("expected Init");
+        };
+        let cfg = init_node_config(tmp.path(), &args).unwrap();
+        assert_eq!(cfg.listen_addr, DEFAULT_INTERACTIVE_LISTEN_ADDR);
+        assert_eq!(cfg.upstream_hubs, vec![DEFAULT_PUBLIC_HUB.to_owned()]);
+        assert!(cfg.tailscale.enabled);
+        assert!(cfg.lan_discovery.enabled);
+        assert!(cfg.auto_dial_discovered_peers);
+
+        let cli_custom = Cli::try_parse_from([
+            "gitiverse",
+            "init",
+            "--force",
+            "--hub",
+            "http://mesh.exadev.io",
+            "--no-tailscale",
+            "--no-lan",
+        ])
+        .unwrap();
+        let Command::Init(custom_args) = cli_custom.command else {
+            panic!("expected Init");
+        };
+        let custom_cfg = init_node_config(tmp.path(), &custom_args).unwrap();
+        assert_eq!(
+            custom_cfg.upstream_hubs,
+            vec!["wss://mesh.exadev.io".to_owned()]
+        );
+        assert!(!custom_cfg.tailscale.enabled);
+        assert!(!custom_cfg.lan_discovery.enabled);
+
+        let cli_no_hub = Cli::try_parse_from(["gitiverse", "init", "--no-hub"]).unwrap();
+        let Command::Init(no_hub_args) = cli_no_hub.command else {
+            panic!("expected Init");
+        };
+        let isolated = init_node_config(tmp.path(), &no_hub_args).unwrap();
+        assert!(isolated.upstream_hubs.is_empty());
     }
 }
