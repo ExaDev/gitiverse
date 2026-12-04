@@ -10,7 +10,7 @@ Decentralised peer-to-peer Git forge built on `wire-mesh`.
 - **`gitiverse-git`**: CLI-backed Git object and ref operations (`CliGitStore`), quarantine pack ingestion (`quarantine_ingest`), packfile building (`build_pack`), mergeability checks, diff summaries, and canonical serialisation.
 - **`gitiverse-cob`**: Signed causal DAGs stored under `refs/cobs/*` and folded into strongly eventually consistent governance (`GovernanceState`), issue (`IssueState`), and pull-request (`PatchState`) projections with maintainer quorum checks.
 - **`gitiverse-ci`**: Declarative `.gitiverse/ci.{yml,yaml,toml}` specifications, signed check attestations (`CheckAttestation`), merge-gate enforcement (`evaluate_merge_gate`), container sandbox execution (`ContainerSandbox`), and opt-in allowlisted local execution (`LocalProcessSandbox`).
-- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports, optional `RelayHub` and `HubMailbox`, optional UDP multicast LAN discovery, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, and Unix domain socket IPC (`0600`).
+- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, and Unix domain socket IPC (`0600`).
 - **`gitiverse-cli` (`gitiverse`)**: CLI client for initialising nodes, managing the background daemon, adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks.
 - **`git-remote-gitiverse`**: Standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
 
@@ -45,6 +45,15 @@ gitiverse daemon start
 gitiverse id
 ```
 
+By default, `gitiverse init` configures `0.0.0.0:9418` for direct mTLS peering, enables automatic Tailscale tailnet discovery and UDP multicast LAN discovery, connects resiliently to `wss://mesh.exadev.io/` (any `http://mesh.exadev.io` or `https://...` hub URL is normalised to `wss://`), and upgrades discovered peers to direct mTLS automatically while falling back seamlessly to hub relay and `HubMailbox` store-and-forward when offline or behind NAT.
+
+For isolated, air-gapped, or custom hub setups, pass `--no-hub`, `--no-tailscale`, `--no-lan`, or `--hub <addr>`:
+
+```sh
+gitiverse init --no-hub --no-tailscale --listen 127.0.0.1:9418
+gitiverse init --hub http://mesh.exadev.io
+```
+
 Create a repository, configure a Git remote, and push commits via `git-remote-gitiverse`:
 
 ```sh
@@ -55,11 +64,12 @@ git remote add origin gitiverse://<repo-id>
 git push -u origin main
 ```
 
-Connect two peers over mutual TLS (or through an upstream `RelayHub`) and clone directly:
+When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev.io/`, they discover each other automatically and you can clone directly by repository ID (or connect explicitly over mTLS if preferred):
 
 ```sh
-gitiverse peer connect 127.0.0.1:9418
 git clone gitiverse://<repo-id>
+# Or connect to an explicit peer address first:
+gitiverse peer connect 127.0.0.1:9418
 ```
 
 ## Building and Testing from Source
