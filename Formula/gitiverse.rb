@@ -10,20 +10,20 @@ class Gitiverse < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/ExaDev/gitiverse/releases/download/v0.1.0/gitiverse-aarch64-macos.tar.gz"
-      sha256 "PLACEHOLDER"
+      sha256 "d2b11efd5edced23693c6afb7520dc923f61d67503c5555a27f6d889cdd1e758"
     else
       url "https://github.com/ExaDev/gitiverse/releases/download/v0.1.0/gitiverse-x86_64-macos.tar.gz"
-      sha256 "PLACEHOLDER"
+      sha256 "76eee20eee4c8c94e7759682f3409b46731b3c5ac3e943a69d721119b6e98f00"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/ExaDev/gitiverse/releases/download/v0.1.0/gitiverse-aarch64-linux.tar.gz"
-      sha256 "PLACEHOLDER"
+      sha256 "cc9859fda6aa53c43053bf157482a8f5e3fbe41afc53471dd3bd12d508a4bc3a"
     else
       url "https://github.com/ExaDev/gitiverse/releases/download/v0.1.0/gitiverse-x86_64-linux.tar.gz"
-      sha256 "PLACEHOLDER"
+      sha256 "5a73549ba926bc136eb32d7496e6527bbbbddfcba69eab09eec04a0fae1f3ba6"
     end
   end
 
