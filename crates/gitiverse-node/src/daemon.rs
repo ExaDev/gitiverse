@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_core::Stream;
+use gitiverse_core::ActorId;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use wire_mesh_core::adapters::{LanDiscovery, TlsTransport, WsTransport};
@@ -21,10 +23,18 @@ use wire_mesh_wire::management::{
 use wire_mesh_wire::transport::PongFrame;
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 
-use crate::config::NodeConfig;
+use crate::config::{NodeConfig, is_loopback_hub, normalize_hub_url};
 use crate::error::NodeError;
 use crate::ipc::bind_and_serve_ipc;
-use crate::sync::NodeRuntime;
+use crate::sync::{
+    ManagedHubSession, NodeRuntime, filter_unspecified_addresses, parse_peer_address,
+};
+use crate::tailscale::{CliTailscaleProvider, TailscaleProvider, spawn_tailscale_discovery};
+
+const HUB_INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HUB_RECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HUB_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const HUB_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// Live handle to a running `gitiverse` daemon, supporting clean asynchronous shutdown.
 pub struct DaemonHandle {
@@ -46,6 +56,9 @@ impl DaemonHandle {
         if let Some(lan) = self._lan {
             lan.close();
         }
+        for task in self.tasks {
+            task.abort();
+        }
         let direct = self.runtime.direct_sessions.read().await.clone();
         for s in direct {
             let _ = s.session.close().await;
@@ -55,19 +68,29 @@ impl DaemonHandle {
             let _ = h.session.close().await;
         }
         drop(self._listen_guards);
-        for task in self.tasks {
-            task.abort();
-        }
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
-/// Starts a `gitiverse` node daemon: transport listeners, optional `RelayHub`/`HubMailbox`, optional `LanDiscovery`, upstream hub connections, background sync, and Unix domain socket IPC.
+/// Starts a `gitiverse` node daemon: transport listeners, optional `RelayHub`/`HubMailbox`, optional `LanDiscovery` and `Tailscale` discovery, upstream hub connections, background sync, and Unix domain socket IPC.
 pub struct NodeDaemon;
 
 impl NodeDaemon {
-    /// Starts the node daemon in the background and returns a [`DaemonHandle`].
+    /// Starts the node daemon in the background using [`CliTailscaleProvider`] when `config.tailscale.enabled` is `true` and returns a [`DaemonHandle`].
     pub async fn start(config: NodeConfig) -> Result<DaemonHandle, NodeError> {
+        let provider: Option<Arc<dyn TailscaleProvider>> = if config.tailscale.enabled {
+            Some(Arc::new(CliTailscaleProvider))
+        } else {
+            None
+        };
+        Self::start_with_tailscale(config, provider).await
+    }
+
+    /// Starts the node daemon in the background with an explicit [`TailscaleProvider`] (used for testing or custom discovery backends).
+    pub async fn start_with_tailscale(
+        config: NodeConfig,
+        provider: Option<Arc<dyn TailscaleProvider>>,
+    ) -> Result<DaemonHandle, NodeError> {
         let runtime = NodeRuntime::open(config.clone()).await?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut guards: Vec<Box<dyn ListenGuard>> = Vec::new();
@@ -140,7 +163,7 @@ impl NodeDaemon {
 
         // Start optional LAN UDP multicast peer discovery.
         let lan = if config.lan_discovery.enabled {
-            let addrs = runtime.listen_addrs.read().await.clone();
+            let addrs = filter_unspecified_addresses(&runtime.listen_addrs.read().await);
             let lan_cfg = config.lan_discovery.to_wire_mesh_config(addrs);
             let (lan, mut lan_rx) = LanDiscovery::bind(
                 lan_cfg,
@@ -166,6 +189,7 @@ impl NodeDaemon {
                                 .peers
                                 .admit_advert(&discovered.advert, rt_lan.clock.now_unix_ms())
                                 .await;
+                            rt_lan.maybe_auto_dial_advert(&discovered.advert).await;
                         }
                     }
                 }
@@ -175,19 +199,67 @@ impl NodeDaemon {
             None
         };
 
-        // Connect to configured upstream relay hubs.
+        // Start optional zero-config Tailscale discovery.
+        if config.tailscale.enabled
+            && let Some(ts_provider) = provider
+        {
+            tasks.push(spawn_tailscale_discovery(
+                Arc::clone(&runtime),
+                config.tailscale.clone(),
+                ts_provider,
+                shutdown_rx.clone(),
+            ));
+        }
+
+        // Connect to configured upstream relay hubs. Loopback hubs perform one synchronous connect attempt for deterministic local tests; transient refusals and remote hubs reconnect resiliently in the background so offline startup never fails.
         for hub_addr in &config.upstream_hubs {
+            let (clean, expected) = parse_peer_address(hub_addr);
+            let normalized = normalize_hub_url(&clean);
+            if normalized.is_empty() {
+                continue;
+            }
+            let is_local = is_loopback_hub(&normalized);
             if let Some(hub) = &relay_hub {
-                let (clean, expected) = crate::sync::parse_peer_address(hub_addr);
-                let client = TlsTransport::new(runtime.identity.tls_identity())
-                    .with_expected_server_peer(expected.map(|a| *a.as_device_id()));
-                let conn = client.connect(&clean).await?;
-                let hub_clone = Arc::clone(hub);
-                tasks.push(tokio::spawn(async move {
-                    let _ = hub_clone.handle_uplink(conn).await;
-                }));
+                let initial_conn = if is_local {
+                    tokio::time::timeout(
+                        HUB_INITIAL_CONNECT_TIMEOUT,
+                        runtime.dial_transport(&normalized, expected),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                };
+                tasks.push(spawn_uplink_reconnect_loop(
+                    Arc::clone(&runtime),
+                    Arc::clone(hub),
+                    normalized,
+                    expected,
+                    initial_conn,
+                    is_local,
+                    shutdown_rx.clone(),
+                ));
             } else {
-                runtime.connect_hub(hub_addr).await?;
+                let initial_session = if is_local {
+                    tokio::time::timeout(
+                        HUB_INITIAL_CONNECT_TIMEOUT,
+                        runtime.connect_hub_resolved(&normalized, expected),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                } else {
+                    None
+                };
+                tasks.push(spawn_hub_reconnect_loop(
+                    Arc::clone(&runtime),
+                    normalized,
+                    expected,
+                    initial_session,
+                    is_local,
+                    shutdown_rx.clone(),
+                ));
             }
         }
 
@@ -234,6 +306,166 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
             break;
         }
     }
+}
+
+fn hub_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(6);
+    HUB_BACKOFF_INITIAL
+        .saturating_mul(1u32 << shift)
+        .min(HUB_BACKOFF_MAX)
+}
+
+fn spawn_hub_reconnect_loop(
+    runtime: Arc<NodeRuntime>,
+    normalized_addr: String,
+    expected_peer: Option<ActorId>,
+    mut active_session: Option<Arc<ManagedHubSession>>,
+    initial_attempted: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt = u32::from(initial_attempted && active_session.is_none());
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if let Some(sess) = active_session.take() {
+                attempt = 0;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = sess.wait_disconnected() => {}
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let delay = hub_backoff_delay(0);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let dial = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(
+                    HUB_RECONNECT_CONNECT_TIMEOUT,
+                    runtime.connect_hub_resolved(&normalized_addr, expected_peer),
+                ) => res,
+            };
+            match dial {
+                Ok(Ok(sess)) => {
+                    if *shutdown_rx.borrow() {
+                        let _ = sess.session.close().await;
+                        break;
+                    }
+                    active_session = Some(sess);
+                    attempt = 0;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let delay = hub_backoff_delay(attempt);
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_uplink_reconnect_loop(
+    runtime: Arc<NodeRuntime>,
+    hub: Arc<RelayHub>,
+    normalized_addr: String,
+    expected_peer: Option<ActorId>,
+    mut active_conn: Option<Box<dyn Connection>>,
+    initial_attempted: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt = u32::from(initial_attempted && active_conn.is_none());
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if let Some(conn) = active_conn.take() {
+                attempt = 0;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = hub.handle_uplink(conn) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let delay = hub_backoff_delay(0);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let dial = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(
+                    HUB_RECONNECT_CONNECT_TIMEOUT,
+                    runtime.dial_transport(&normalized_addr, expected_peer),
+                ) => res,
+            };
+            match dial {
+                Ok(Ok(conn)) => {
+                    active_conn = Some(conn);
+                    attempt = 0;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let delay = hub_backoff_delay(attempt);
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn spawn_accept_loop(
@@ -386,4 +618,25 @@ async fn dispatch_hub_manage(
         code: "unknown-verb".to_owned(),
         message: Some(command.verb.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_start_does_not_abort_when_upstream_hubs_are_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_loopback = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let mut cfg = NodeConfig::with_data_dir(tmp.path());
+        cfg.listen_addr = "127.0.0.1:0".to_owned();
+        cfg.upstream_hubs = vec![closed_loopback, "wss://offline-hub.invalid/".to_owned()];
+
+        let handle = NodeDaemon::start(cfg).await.unwrap();
+        assert!(handle.runtime.hub_sessions.read().await.is_empty());
+        handle.shutdown().await;
+    }
 }

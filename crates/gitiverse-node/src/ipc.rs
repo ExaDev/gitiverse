@@ -465,7 +465,13 @@ pub async fn execute_ipc_request(
         IpcRequest::Status => {
             let cfg = runtime.config.read().await.clone();
             let listen_addrs = runtime.listen_addrs.read().await.clone();
-            let direct_peer_count = runtime.direct_sessions.read().await.len();
+            let direct_peer_count = runtime
+                .direct_sessions
+                .read()
+                .await
+                .iter()
+                .filter(|s| !s.is_closed())
+                .count();
             let connected_hubs = runtime
                 .hub_sessions
                 .read()

@@ -9,10 +9,12 @@ pub mod identity;
 pub mod ipc;
 pub mod repo_store;
 pub mod sync;
+pub mod tailscale;
 
 pub use config::{
-    CiConfig, DEFAULT_LISTEN_ADDR, DEFAULT_SOCKET_NAME, GITIVERSE_HOME_ENV, LanConfig,
-    MailboxLimitsConfig, NodeConfig, resolve_data_dir,
+    CiConfig, DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_LISTEN_ADDR, DEFAULT_PUBLIC_HUB,
+    DEFAULT_SOCKET_NAME, GITIVERSE_HOME_ENV, LanConfig, MailboxLimitsConfig, NodeConfig,
+    TailscaleConfig, is_loopback_hub, normalize_hub_url, resolve_data_dir,
 };
 pub use daemon::{DaemonHandle, NodeDaemon};
 pub use error::NodeError;
@@ -26,5 +28,11 @@ pub use ipc::{
 };
 pub use repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 pub use sync::{
-    MailboxEntry, ManagedHubSession, ManagedPeerSession, NodeRuntime, PeerRoute, parse_peer_address,
+    MailboxEntry, ManagedHubSession, ManagedPeerSession, NodeRuntime, PeerRoute,
+    extract_dialable_advert_addresses, filter_hub_advert_addresses, filter_unspecified_addresses,
+    parse_peer_address,
+};
+pub use tailscale::{
+    CliTailscaleProvider, TailscalePeer, TailscaleProvider, TailscaleSnapshot,
+    is_tailscale_address, parse_tailscale_status_json,
 };

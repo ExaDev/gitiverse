@@ -14,6 +14,7 @@ fn base_node_config(data_dir: &Path) -> NodeConfig {
     cfg.require_client_cert = true;
     cfg.ws_listen_addr = None;
     cfg.lan_discovery.enabled = false;
+    cfg.auto_dial_discovered_peers = false;
     cfg.enable_relay_hub = false;
     cfg.ci.enabled = false;
     cfg

@@ -15,8 +15,14 @@ use crate::error::NodeError;
 /// Environment variable overriding the `gitiverse` node data directory.
 pub const GITIVERSE_HOME_ENV: &str = "GITIVERSE_HOME";
 
-/// Default listen address for mutual-TLS wire-mesh connections.
+/// Default listen address for mutual-TLS wire-mesh connections (hermetic loopback default).
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:9418";
+
+/// Default listen address written by `gitiverse init` so LAN and Tailscale peers can connect directly.
+pub const DEFAULT_INTERACTIVE_LISTEN_ADDR: &str = "0.0.0.0:9418";
+
+/// Default public `wire-mesh` relay hub used by interactive nodes when no override is configured.
+pub const DEFAULT_PUBLIC_HUB: &str = "wss://mesh.exadev.io/";
 
 /// Default Unix socket filename inside `data_dir`.
 pub const DEFAULT_SOCKET_NAME: &str = "gitiverse.sock";
@@ -167,26 +173,64 @@ impl CiConfig {
     }
 }
 
+/// Optional zero-config Tailscale peer discovery and probing settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailscaleConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub poll_interval_secs: u64,
+    pub probe_timeout_ms: u64,
+    pub advertise_to_public_hubs: bool,
+}
+
+impl Default for TailscaleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 9418,
+            poll_interval_secs: 30,
+            probe_timeout_ms: 2_000,
+            advertise_to_public_hubs: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent configuration for a `gitiverse` node daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub data_dir: PathBuf,
     pub listen_addr: String,
+    #[serde(default = "default_true")]
     pub require_client_cert: bool,
     pub ws_listen_addr: Option<String>,
+    #[serde(default)]
     pub ws_use_tls: bool,
+    #[serde(default)]
     pub lan_discovery: LanConfig,
+    #[serde(default)]
     pub enable_relay_hub: bool,
+    #[serde(default)]
     pub mailbox_limits: MailboxLimitsConfig,
-    #[serde(alias = "relay_hubs")]
+    #[serde(alias = "relay_hubs", default)]
     pub upstream_hubs: Vec<String>,
+    #[serde(default)]
     pub ci: CiConfig,
     pub socket_path: Option<PathBuf>,
+    #[serde(default)]
     pub auto_approve_capability_requests: bool,
+    #[serde(default)]
+    pub tailscale: TailscaleConfig,
+    #[serde(default = "default_true")]
+    pub auto_dial_discovered_peers: bool,
 }
 
 impl NodeConfig {
-    /// Creates default configuration rooted at `data_dir`.
+    /// Creates hermetic default configuration rooted at `data_dir` (loopback listen, no upstream hubs, LAN/Tailscale disabled).
     #[must_use]
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -202,7 +246,21 @@ impl NodeConfig {
             ci: CiConfig::default(),
             socket_path: None,
             auto_approve_capability_requests: false,
+            tailscale: TailscaleConfig::default(),
+            auto_dial_discovered_peers: true,
         }
+    }
+
+    /// Creates interactive zero-config node defaults for `gitiverse init` (`0.0.0.0:9418`, public hub `wss://mesh.exadev.io/`, LAN and Tailscale discovery enabled).
+    #[must_use]
+    pub fn interactive_defaults(data_dir: impl Into<PathBuf>) -> Self {
+        let mut cfg = Self::with_data_dir(data_dir);
+        cfg.listen_addr = DEFAULT_INTERACTIVE_LISTEN_ADDR.to_owned();
+        cfg.upstream_hubs = vec![DEFAULT_PUBLIC_HUB.to_owned()];
+        cfg.lan_discovery.enabled = true;
+        cfg.tailscale.enabled = true;
+        cfg.auto_dial_discovered_peers = true;
+        cfg
     }
 
     /// Creates default configuration resolving `data_dir` from `$GITIVERSE_HOME` or `~/.local/share/gitiverse`.
@@ -253,6 +311,143 @@ impl NodeConfig {
     }
 }
 
+/// Normalises user-supplied hub URLs (`https://` and non-loopback `http://` upgrade to `wss://`; loopback `http://` upgrades to `ws://`; bare `mesh.exadev.io` upgrades to `wss://mesh.exadev.io`; existing `ws://`, `wss://`, and `host:port` addresses are preserved).
+#[must_use]
+pub fn normalize_hub_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = strip_scheme_ci(trimmed, "https://") {
+        return format!("wss://{rest}");
+    }
+    if let Some(rest) = strip_scheme_ci(trimmed, "http://") {
+        if is_loopback_authority_prefix(rest) {
+            return format!("ws://{rest}");
+        }
+        return format!("wss://{rest}");
+    }
+    if let Some(rest) = strip_scheme_ci(trimmed, "wss://") {
+        return format!("wss://{rest}");
+    }
+    if let Some(rest) = strip_scheme_ci(trimmed, "ws://") {
+        return format!("ws://{rest}");
+    }
+    if is_bare_public_hub_host(trimmed) {
+        return format!("wss://{trimmed}");
+    }
+    trimmed.to_owned()
+}
+
+fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
+    if input.len() >= scheme.len() && input.is_char_boundary(scheme.len()) {
+        let (head, tail) = input.split_at(scheme.len());
+        if head.eq_ignore_ascii_case(scheme) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn is_loopback_authority_prefix(rest: &str) -> bool {
+    for prefix in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest.len() >= prefix.len() && rest.is_char_boundary(prefix.len()) {
+            let (head, tail) = rest.split_at(prefix.len());
+            if head.eq_ignore_ascii_case(prefix)
+                && matches!(tail.bytes().next(), None | Some(b':' | b'/' | b'?'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_public_hub_host(trimmed: &str) -> bool {
+    const HOST: &str = "mesh.exadev.io";
+    if trimmed.len() >= HOST.len() && trimmed.is_char_boundary(HOST.len()) {
+        let (head, tail) = trimmed.split_at(HOST.len());
+        if head.eq_ignore_ascii_case(HOST)
+            && matches!(tail.bytes().next(), None | Some(b'/' | b'?' | b'#'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn extract_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_actor = if let Some((actor_part, rest)) = trimmed.split_once('@')
+        && !actor_part.contains("://")
+        && actor_part.parse::<ActorId>().is_ok()
+    {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let mut after_scheme = without_actor;
+    for scheme in ["wss://", "ws://", "https://", "http://", "tls://", "tcp://"] {
+        if let Some(rest) = strip_scheme_ci(without_actor, scheme) {
+            after_scheme = rest;
+            break;
+        }
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme)
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].trim();
+        if host.is_empty() {
+            return None;
+        }
+        let suffix = &rest[end + 1..];
+        let port = if let Some(port_str) = suffix.strip_prefix(':') {
+            Some(port_str.parse::<u16>().ok()?)
+        } else if suffix.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        return Some((host.to_owned(), port));
+    }
+    if authority.parse::<std::net::IpAddr>().is_ok() {
+        return Some((authority.to_owned(), None));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let host = host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_owned(), Some(port)));
+    }
+    Some((authority.to_owned(), None))
+}
+
+/// Returns `true` when `addr` targets a loopback host (`127.0.0.0/8`, `::1`, or `localhost`).
+#[must_use]
+pub fn is_loopback_hub(addr: &str) -> bool {
+    let Some((host, _)) = extract_host_and_port(addr) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +473,129 @@ mod tests {
 
         let loaded = NodeConfig::load_or_default(tmp.path()).unwrap();
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn legacy_toml_without_tailscale_or_auto_dial_deserialises_with_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_toml = format!(
+            concat!(
+                "data_dir = {:?}\n",
+                "listen_addr = \"127.0.0.1:9418\"\n",
+                "require_client_cert = true\n",
+                "ws_use_tls = false\n",
+                "enable_relay_hub = false\n",
+                "upstream_hubs = [\"127.0.0.1:9420\"]\n",
+                "auto_approve_capability_requests = false\n",
+                "\n",
+                "[lan_discovery]\n",
+                "enabled = false\n",
+                "multicast_group = \"239.255.77.77\"\n",
+                "port = 47777\n",
+                "interface = \"0.0.0.0\"\n",
+                "bind_addr = \"0.0.0.0\"\n",
+                "multicast_loop = true\n",
+                "announce_interval_ms = 5000\n",
+                "\n",
+                "[mailbox_limits]\n",
+                "enabled = true\n",
+                "max_logs = 256\n",
+                "max_log_bytes = 4194304\n",
+                "max_entry_bytes = 524288\n",
+                "read_batch = 64\n",
+                "\n",
+                "[ci]\n",
+                "enabled = false\n",
+                "allow_local_process = false\n",
+                "allowed_repos = []\n",
+                "allowed_signers = []\n",
+                "trusted_runners = []\n",
+                "container_fallback = false\n",
+            ),
+            tmp.path()
+        );
+        std::fs::write(NodeConfig::config_file_path(tmp.path()), legacy_toml).unwrap();
+
+        let loaded = NodeConfig::load_or_default(tmp.path()).unwrap();
+        assert_eq!(loaded.tailscale, TailscaleConfig::default());
+        assert!(!loaded.tailscale.enabled);
+        assert!(loaded.auto_dial_discovered_peers);
+        assert_eq!(loaded.upstream_hubs, vec!["127.0.0.1:9420".to_owned()]);
+    }
+
+    #[test]
+    fn interactive_defaults_enable_zero_config_discovery() {
+        let cfg = NodeConfig::interactive_defaults("/tmp/gitiverse-interactive");
+        assert_eq!(cfg.listen_addr, DEFAULT_INTERACTIVE_LISTEN_ADDR);
+        assert_eq!(cfg.upstream_hubs, vec![DEFAULT_PUBLIC_HUB.to_owned()]);
+        assert!(cfg.lan_discovery.enabled);
+        assert!(cfg.tailscale.enabled);
+        assert!(cfg.auto_dial_discovered_peers);
+
+        let hermetic = NodeConfig::with_data_dir("/tmp/gitiverse-hermetic");
+        assert_eq!(hermetic.listen_addr, DEFAULT_LISTEN_ADDR);
+        assert!(hermetic.upstream_hubs.is_empty());
+        assert!(!hermetic.lan_discovery.enabled);
+        assert!(!hermetic.tailscale.enabled);
+        assert!(hermetic.auto_dial_discovered_peers);
+    }
+
+    #[test]
+    fn normalize_hub_url_handles_schemes_loopback_and_bare_public_host() {
+        assert_eq!(
+            normalize_hub_url("  https://mesh.exadev.io/  "),
+            "wss://mesh.exadev.io/"
+        );
+        assert_eq!(
+            normalize_hub_url("http://mesh.exadev.io"),
+            "wss://mesh.exadev.io"
+        );
+        assert_eq!(
+            normalize_hub_url("http://mesh.exadev.io/"),
+            "wss://mesh.exadev.io/"
+        );
+        assert_eq!(
+            normalize_hub_url("http://example.com:8443/hub"),
+            "wss://example.com:8443/hub"
+        );
+        assert_eq!(normalize_hub_url("http://localhost"), "ws://localhost");
+        assert_eq!(
+            normalize_hub_url("http://localhost:9419/ws"),
+            "ws://localhost:9419/ws"
+        );
+        assert_eq!(
+            normalize_hub_url("http://127.0.0.1:9419"),
+            "ws://127.0.0.1:9419"
+        );
+        assert_eq!(normalize_hub_url("http://[::1]:9419/"), "ws://[::1]:9419/");
+        assert_eq!(
+            normalize_hub_url("http://localhost.evil.com"),
+            "wss://localhost.evil.com"
+        );
+        assert_eq!(normalize_hub_url("mesh.exadev.io"), "wss://mesh.exadev.io");
+        assert_eq!(
+            normalize_hub_url("mesh.exadev.io/room"),
+            "wss://mesh.exadev.io/room"
+        );
+        assert_eq!(
+            normalize_hub_url("wss://mesh.exadev.io/"),
+            "wss://mesh.exadev.io/"
+        );
+        assert_eq!(
+            normalize_hub_url("ws://127.0.0.1:9419"),
+            "ws://127.0.0.1:9419"
+        );
+        assert_eq!(normalize_hub_url("127.0.0.1:9420"), "127.0.0.1:9420");
+        assert_eq!(normalize_hub_url("hub.internal:9418"), "hub.internal:9418");
+    }
+
+    #[test]
+    fn is_loopback_hub_detects_local_vs_remote() {
+        assert!(is_loopback_hub("127.0.0.1:9420"));
+        assert!(is_loopback_hub("ws://127.0.0.1:9419"));
+        assert!(is_loopback_hub("wss://localhost:9419/"));
+        assert!(is_loopback_hub("[::1]:9418"));
+        assert!(!is_loopback_hub("wss://mesh.exadev.io/"));
+        assert!(!is_loopback_hub("100.64.0.10:9418"));
     }
 }

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use gitiverse_core::{
 };
 use gitiverse_git::{GitStore, Oid, RefUpdateSpec};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot, watch};
 use wire_mesh_core::adapters::{FsStorage, SystemClock, TlsTransport, WsTransport};
 use wire_mesh_core::domain::BulkSource;
 use wire_mesh_core::domain::bulk::{
@@ -49,18 +51,22 @@ use wire_mesh_wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
+use wire_mesh_wire::transport::PeerAdvert;
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{decode_exact, to_vec};
 
-use crate::config::NodeConfig;
+use crate::config::{NodeConfig, extract_host_and_port, is_loopback_hub, normalize_hub_url};
 use crate::error::NodeError;
 use crate::identity::{
     PeerDirectoryStore, PersistentIdentity, TokenStore, load_revocation_store, open_fs_storage,
 };
 use crate::repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
+use crate::tailscale::is_tailscale_address;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const AUTO_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const AUTO_DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const DEFAULT_BULK_WINDOW: u64 = 512 * 1024;
 const BULK_CONTENT_PUSH: &str = "application/x-gitiverse-push";
 const BULK_CONTENT_FETCH: &str = "application/x-gitiverse-fetch";
@@ -102,6 +108,15 @@ pub struct ManagedPeerSession {
     pub session: Arc<Session>,
     pub bulk_conn: BulkConnection,
     pub active_senders: Arc<StdMutex<Vec<BulkSender>>>,
+    closed: AtomicBool,
+}
+
+impl ManagedPeerSession {
+    /// Returns `true` once the session has emitted `SessionEvent::Disconnected`.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 /// Active hub session carrying both `HubMailbox` `core/data` and end-to-end encrypted relayed pairings.
@@ -113,11 +128,23 @@ pub struct ManagedHubSession {
     pub mailbox_notify: Arc<Notify>,
     pub mailbox_confirm: Arc<StdMutex<HashMap<DeviceId, u64>>>,
     pub data_lock: AsyncMutex<()>,
+    disconnected_tx: watch::Sender<bool>,
+    disconnected_rx: watch::Receiver<bool>,
 }
 
 impl ManagedHubSession {
     async fn bulk_conn_for(&self, peer: DeviceId) -> BulkConnection {
         bulk_conn_in_map(&self.relayed_bulk_conns, &self.session, peer).await
+    }
+
+    /// Waits until this hub session emits `SessionEvent::Disconnected`.
+    pub async fn wait_disconnected(&self) {
+        let mut rx = self.disconnected_rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -152,6 +179,12 @@ struct PendingFetchOffer {
     completion_tx: oneshot::Sender<BulkReceiveResult>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct AutoDialState {
+    in_flight: bool,
+    cooldown_until: Option<tokio::time::Instant>,
+}
+
 /// Shared runtime coordinating storage, cryptography, transports, replication, capability enforcement, and sync.
 pub struct NodeRuntime {
     pub config: RwLock<NodeConfig>,
@@ -166,6 +199,7 @@ pub struct NodeRuntime {
     pub direct_sessions: RwLock<Vec<Arc<ManagedPeerSession>>>,
     pub hub_sessions: RwLock<Vec<Arc<ManagedHubSession>>>,
     pub listen_addrs: RwLock<Vec<String>>,
+    auto_dial_attempts: StdMutex<HashMap<DeviceId, AutoDialState>>,
     pending_fetch_offers: StdMutex<HashMap<TransferId, PendingFetchOffer>>,
     completed_push_bulks: StdMutex<HashMap<TransferId, BulkReceiveResult>>,
     push_bulk_waiters: StdMutex<HashMap<TransferId, oneshot::Sender<BulkReceiveResult>>>,
@@ -209,6 +243,7 @@ impl NodeRuntime {
             direct_sessions: RwLock::new(Vec::new()),
             hub_sessions: RwLock::new(Vec::new()),
             listen_addrs: RwLock::new(Vec::new()),
+            auto_dial_attempts: StdMutex::new(HashMap::new()),
             pending_fetch_offers: StdMutex::new(HashMap::new()),
             completed_push_bulks: StdMutex::new(HashMap::new()),
             push_bulk_waiters: StdMutex::new(HashMap::new()),
@@ -818,7 +853,7 @@ impl NodeRuntime {
             None,
         );
 
-        let listen_addrs = self.listen_addrs.read().await.clone();
+        let listen_addrs = filter_unspecified_addresses(&self.listen_addrs.read().await);
         let gossip_cfg = GossipConfig {
             identity: self.identity.identity_port(),
             clock: Arc::clone(&self.clock),
@@ -874,6 +909,7 @@ impl NodeRuntime {
             session: Arc::clone(&session),
             bulk_conn: bulk_conn.clone(),
             active_senders: Arc::clone(&active_senders),
+            closed: AtomicBool::new(false),
         });
         self.direct_sessions
             .write()
@@ -900,7 +936,7 @@ impl NodeRuntime {
             Arc::clone(&active_senders),
             None,
         );
-        let listen_addrs = self.listen_addrs.read().await.clone();
+        let listen_addrs = filter_unspecified_addresses(&self.listen_addrs.read().await);
         let gossip_cfg = GossipConfig {
             identity: self.identity.identity_port(),
             clock: Arc::clone(&self.clock),
@@ -925,6 +961,7 @@ impl NodeRuntime {
             session,
             bulk_conn,
             active_senders,
+            closed: AtomicBool::new(false),
         });
         if direct_peer.is_some() {
             self.direct_sessions
@@ -939,7 +976,17 @@ impl NodeRuntime {
     /// Connects to an upstream relay hub over mTLS or WebSocket and registers our `PeerAdvert` + `RelayClient`.
     pub async fn connect_hub(self: &Arc<Self>, address: &str) -> Result<(), NodeError> {
         let (addr_clean, parsed_peer) = parse_peer_address(address);
-        let conn = self.dial_transport(&addr_clean, parsed_peer).await?;
+        let normalized = normalize_hub_url(&addr_clean);
+        let _ = self.connect_hub_resolved(&normalized, parsed_peer).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn connect_hub_resolved(
+        self: &Arc<Self>,
+        normalized_addr: &str,
+        expected_peer: Option<ActorId>,
+    ) -> Result<Arc<ManagedHubSession>, NodeError> {
+        let conn = self.dial_transport(normalized_addr, expected_peer).await?;
         let active_senders = Arc::new(StdMutex::new(Vec::new()));
         let mailbox_notify = Arc::new(Notify::new());
         let mailbox_confirm = Arc::new(StdMutex::new(HashMap::new()));
@@ -948,11 +995,14 @@ impl NodeRuntime {
 
         let id_port = self.identity.identity_port();
         let clock = Arc::clone(&self.clock);
+        let advertise_tailscale = self.config.read().await.tailscale.advertise_to_public_hubs;
         let listen_addrs = self.listen_addrs.read().await.clone();
+        let advert_addrs =
+            filter_hub_advert_addresses(&listen_addrs, normalized_addr, advertise_tailscale);
         let gossip_cfg = GossipConfig {
             identity: Arc::clone(&id_port),
             clock: Arc::clone(&clock),
-            addresses: listen_addrs,
+            addresses: advert_addrs,
             accepted: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
         };
@@ -977,32 +1027,35 @@ impl NodeRuntime {
                 Arc::new(RelayClient::new(link, channels))
             })
             .gossiping(gossip_cfg)
-            .hub_address(addr_clean.clone());
+            .hub_address(normalized_addr.to_owned());
 
         let (session, events_rx) =
             Session::accept_with(conn, [DOMAIN_ID.to_owned()], registry, options).await?;
         let session = Arc::new(session);
         let _ = session_slot.set(Arc::clone(&session));
+        let (disconnected_tx, disconnected_rx) = watch::channel(false);
 
         let managed_hub = Arc::new(ManagedHubSession {
-            address: addr_clean,
+            address: normalized_addr.to_owned(),
             session: Arc::clone(&session),
             relayed_bulk_conns,
             active_senders,
             mailbox_notify,
             mailbox_confirm,
             data_lock: AsyncMutex::new(()),
+            disconnected_tx,
+            disconnected_rx,
         });
         self.hub_sessions
             .write()
             .await
             .push(Arc::clone(&managed_hub));
 
-        self.spawn_hub_event_loop(managed_hub, events_rx);
-        Ok(())
+        self.spawn_hub_event_loop(Arc::clone(&managed_hub), events_rx);
+        Ok(managed_hub)
     }
 
-    async fn dial_transport(
+    pub(crate) async fn dial_transport(
         &self,
         address: &str,
         expected_peer: Option<ActorId>,
@@ -1016,6 +1069,115 @@ impl NodeRuntime {
                 .with_expected_server_peer(expected_dev);
             Ok(tls.connect(address).await?)
         }
+    }
+
+    /// Returns the set of `DeviceId`s that currently have an open direct peer session.
+    pub async fn active_direct_device_ids(&self) -> BTreeSet<DeviceId> {
+        let direct = self.direct_sessions.read().await;
+        direct
+            .iter()
+            .filter(|s| !s.is_closed())
+            .map(|s| *s.peer.as_device_id())
+            .collect()
+    }
+
+    /// Returns `true` when `device` already has an open direct peer session.
+    pub async fn has_active_direct_device(&self, device: DeviceId) -> bool {
+        let direct = self.direct_sessions.read().await;
+        direct
+            .iter()
+            .any(|s| *s.peer.as_device_id() == device && !s.is_closed())
+    }
+
+    /// Returns `true` when an open direct session already connects to `target`.
+    pub async fn is_direct_target_connected(&self, target: &str) -> bool {
+        {
+            let direct = self.direct_sessions.read().await;
+            if direct
+                .iter()
+                .any(|s| !s.is_closed() && s.address.as_deref() == Some(target))
+            {
+                return true;
+            }
+        }
+        let active = self.active_direct_device_ids().await;
+        if active.is_empty() {
+            return false;
+        }
+        if let Ok(known) = self.peers.list().await {
+            for rec in known {
+                if active.contains(rec.actor_id.as_device_id())
+                    && rec.addresses.iter().any(|addr| addr == target)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Attempts a non-blocking direct mTLS upgrade for a discovered `PeerAdvert` when `auto_dial_discovered_peers` is enabled.
+    pub async fn maybe_auto_dial_advert(self: &Arc<Self>, advert: &PeerAdvert) {
+        if !self.config.read().await.auto_dial_discovered_peers {
+            return;
+        }
+        let target_dev = advert.device;
+        if target_dev == self.identity.device_id() {
+            return;
+        }
+        if self.has_active_direct_device(target_dev).await {
+            return;
+        }
+        let own_listen_addrs = self.listen_addrs.read().await.clone();
+        let addrs = extract_dialable_advert_addresses(&advert.addresses, &own_listen_addrs);
+        if addrs.is_empty() {
+            return;
+        }
+        {
+            let now = tokio::time::Instant::now();
+            let mut map = self
+                .auto_dial_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(target_dev).or_default();
+            if entry.in_flight || entry.cooldown_until.is_some_and(|until| now < until) {
+                return;
+            }
+            entry.in_flight = true;
+        }
+
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            let target_actor = ActorId(target_dev);
+            let mut succeeded = false;
+            for addr in addrs {
+                if rt.has_active_direct_device(target_dev).await {
+                    succeeded = true;
+                    break;
+                }
+                let res = tokio::time::timeout(
+                    AUTO_DIAL_TIMEOUT,
+                    rt.connect_peer(&addr, Some(target_actor)),
+                )
+                .await;
+                if matches!(res, Ok(Ok(_))) {
+                    succeeded = true;
+                    break;
+                }
+            }
+            let mut map = rt
+                .auto_dial_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&target_dev) {
+                entry.in_flight = false;
+                entry.cooldown_until = if succeeded {
+                    None
+                } else {
+                    Some(tokio::time::Instant::now() + AUTO_DIAL_FAILURE_COOLDOWN)
+                };
+            }
+        });
     }
 
     fn spawn_direct_event_loop(
@@ -1034,6 +1196,7 @@ impl NodeRuntime {
                                     .peers
                                     .admit_advert(&entry.advert, rt.clock.now_unix_ms())
                                     .await;
+                                rt.maybe_auto_dial_advert(&entry.advert).await;
                             }
                         }
                     }
@@ -1064,6 +1227,7 @@ impl NodeRuntime {
                         let _ = rt.handle_direct_data_frame(&managed.session, frame).await;
                     }
                     SessionEvent::Disconnected { .. } => {
+                        managed.closed.store(true, Ordering::Release);
                         let senders = managed
                             .active_senders
                             .lock()
@@ -1098,6 +1262,7 @@ impl NodeRuntime {
                                     .peers
                                     .admit_advert(&entry.advert, rt.clock.now_unix_ms())
                                     .await;
+                                rt.maybe_auto_dial_advert(&entry.advert).await;
                             }
                         }
                     }
@@ -1133,6 +1298,7 @@ impl NodeRuntime {
                         let _ = rt.handle_direct_data_frame(&hub.session, frame).await;
                     }
                     SessionEvent::Disconnected { .. } => {
+                        let _ = hub.disconnected_tx.send(true);
                         let mut hubs = rt.hub_sessions.write().await;
                         hubs.retain(|h| !Arc::ptr_eq(h, &hub));
                         break;
@@ -1312,7 +1478,7 @@ impl NodeRuntime {
     pub async fn resolve_route(&self, target: &ActorId) -> Option<PeerRoute> {
         {
             let direct = self.direct_sessions.read().await;
-            if let Some(found) = direct.iter().find(|s| &s.peer == target) {
+            if let Some(found) = direct.iter().find(|s| &s.peer == target && !s.is_closed()) {
                 return Some(PeerRoute::Direct(Arc::clone(found)));
             }
         }
@@ -1994,7 +2160,9 @@ impl NodeRuntime {
         {
             let direct = self.direct_sessions.read().await;
             for s in direct.iter() {
-                routes.push(PeerRoute::Direct(Arc::clone(s)));
+                if !s.is_closed() {
+                    routes.push(PeerRoute::Direct(Arc::clone(s)));
+                }
             }
         }
         {
@@ -2558,10 +2726,83 @@ fn parse_repo_id_from_scope(scope: &CapabilityScope) -> Option<RepoId> {
     }
 }
 
+/// Returns `true` when `addr` is an unspecified bind address (`0.0.0.0`, `::`) or carries port `0`.
+#[must_use]
+pub fn is_unspecified_or_zero_port(addr: &str) -> bool {
+    let Some((host, port)) = extract_host_and_port(addr) else {
+        return true;
+    };
+    if port == Some(0) {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+}
+
+/// Drops unspecified bind addresses (`0.0.0.0:*`, `[::]:*`, port `0`) from a list of listen addresses.
+#[must_use]
+pub fn filter_unspecified_addresses(addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in addrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_unspecified_or_zero_port(trimmed) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Filters `listen_addrs` for inclusion in a `PeerAdvert` sent to `hub_addr`, omitting unspecified/zero-port bind addresses and omitting CGNAT/`*.ts.net` Tailscale addresses when targeting a non-loopback hub unless `advertise_tailscale_to_public_hubs` is `true`.
+#[must_use]
+pub fn filter_hub_advert_addresses(
+    listen_addrs: &[String],
+    hub_addr: &str,
+    advertise_tailscale_to_public_hubs: bool,
+) -> Vec<String> {
+    let suppress_tailscale = !advertise_tailscale_to_public_hubs && !is_loopback_hub(hub_addr);
+    let mut out = Vec::new();
+    for addr in filter_unspecified_addresses(listen_addrs) {
+        if suppress_tailscale && is_tailscale_address(&addr) {
+            continue;
+        }
+        out.push(addr);
+    }
+    out
+}
+
+/// Extracts concrete dialable `host:port` or WebSocket URLs from a received `PeerAdvert`, omitting unspecified addresses and `own_listen_addrs`.
+#[must_use]
+pub fn extract_dialable_advert_addresses(
+    advert_addresses: &[String],
+    own_listen_addrs: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in advert_addresses {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_unspecified_or_zero_port(trimmed) {
+            continue;
+        }
+        if own_listen_addrs.iter().any(|own| own.trim() == trimmed) {
+            continue;
+        }
+        let is_dialable = trimmed.starts_with("ws://")
+            || trimmed.starts_with("wss://")
+            || trimmed.starts_with("tls://")
+            || trimmed.parse::<SocketAddr>().is_ok()
+            || extract_host_and_port(trimmed).is_some_and(|(_, port)| port.is_some_and(|p| p != 0));
+        if is_dialable && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 /// Parses optional `<actor_id>@<address>` peer dial strings into `(address, Option<ActorId>)`.
 pub fn parse_peer_address(raw: &str) -> (String, Option<ActorId>) {
-    if !raw.contains("://")
-        && let Some((actor_hex, addr)) = raw.split_once('@')
+    if let Some((actor_hex, addr)) = raw.split_once('@')
+        && !actor_hex.contains("://")
         && let Ok(actor) = ActorId::from_hex(actor_hex)
     {
         return (addr.to_owned(), Some(actor));
@@ -2674,4 +2915,74 @@ fn cbor_ref_updates(val: Option<&CborValue>) -> Result<Vec<RefUpdate>, String> {
 #[must_use]
 pub fn format_transfer_id(id: &TransferId) -> String {
     transfer_id_hex(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_hub_advert_addresses_drops_unspecified_and_protects_tailscale_privacy() {
+        let addrs = vec![
+            "0.0.0.0:9418".to_owned(),
+            "[::]:9418".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "100.64.1.2:9418".to_owned(),
+            "laptop.tail1234.ts.net:9418".to_owned(),
+            "203.0.113.42:9418".to_owned(),
+        ];
+
+        assert_eq!(
+            filter_hub_advert_addresses(&addrs, "wss://mesh.exadev.io/", false),
+            vec!["203.0.113.42:9418".to_owned()]
+        );
+        assert_eq!(
+            filter_hub_advert_addresses(&addrs, "wss://mesh.exadev.io/", true),
+            vec![
+                "100.64.1.2:9418".to_owned(),
+                "laptop.tail1234.ts.net:9418".to_owned(),
+                "203.0.113.42:9418".to_owned(),
+            ]
+        );
+        assert_eq!(
+            filter_hub_advert_addresses(&addrs, "127.0.0.1:9420", false),
+            vec![
+                "100.64.1.2:9418".to_owned(),
+                "laptop.tail1234.ts.net:9418".to_owned(),
+                "203.0.113.42:9418".to_owned(),
+            ]
+        );
+        assert!(
+            filter_hub_advert_addresses(
+                &["0.0.0.0:9418".to_owned(), "100.64.1.2:9418".to_owned()],
+                "wss://mesh.exadev.io/",
+                false,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn extract_dialable_advert_addresses_ignores_unspecified_own_and_unusable_entries() {
+        let advert_addrs = vec![
+            "0.0.0.0:9418".to_owned(),
+            "[::]:9418".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "127.0.0.1:4001".to_owned(),
+            "127.0.0.1:4002".to_owned(),
+            "peer.tail123.ts.net:9418".to_owned(),
+            "wss://peer.example.com/ws".to_owned(),
+            "bare-host-without-port".to_owned(),
+        ];
+        let own = vec!["127.0.0.1:4001".to_owned()];
+
+        assert_eq!(
+            extract_dialable_advert_addresses(&advert_addrs, &own),
+            vec![
+                "127.0.0.1:4002".to_owned(),
+                "peer.tail123.ts.net:9418".to_owned(),
+                "wss://peer.example.com/ws".to_owned(),
+            ]
+        );
+    }
 }
