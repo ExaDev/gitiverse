@@ -1,0 +1,193 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build, Lint, and Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: public/gitiverse
+    steps:
+      - name: Check out gitiverse
+        uses: actions/checkout@v4
+        with:
+          path: public/gitiverse
+
+      # Cargo path dependencies resolve ../../wire-mesh-worktrees/rust-parity from public/gitiverse.
+      - name: Check out sibling wire-mesh repository
+        uses: actions/checkout@v4
+        with:
+          repository: ExaDev/wire-mesh
+          ref: feat/rust-parity
+          path: wire-mesh-worktrees/rust-parity
+          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build binaries
+        run: cargo build --workspace --bins
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Validate Homebrew formula and renderer script
+        run: |
+          ruby -c Formula/gitiverse.rb
+          sh -n scripts/render-formula.sh
+          tmp_formula="$(mktemp)"
+          cp Formula/gitiverse.rb "$tmp_formula"
+          scripts/render-formula.sh 0.1.0 PLACEHOLDER PLACEHOLDER PLACEHOLDER PLACEHOLDER
+          cmp -s Formula/gitiverse.rb "$tmp_formula"
+          rm -f "$tmp_formula"
+
+  build-release:
+    name: Build Release (${{ matrix.asset }})
+    needs: [ci]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: aarch64-macos
+            target: aarch64-apple-darwin
+            os: macos-14
+            cross_gcc: false
+          - asset: x86_64-macos
+            target: x86_64-apple-darwin
+            os: macos-14
+            cross_gcc: false
+          - asset: aarch64-linux
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross_gcc: true
+          - asset: x86_64-linux
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross_gcc: false
+    defaults:
+      run:
+        working-directory: public/gitiverse
+    steps:
+      - name: Check out gitiverse
+        uses: actions/checkout@v4
+        with:
+          path: public/gitiverse
+
+      - name: Check out sibling wire-mesh repository
+        uses: actions/checkout@v4
+        with:
+          repository: ExaDev/wire-mesh
+          ref: feat/rust-parity
+          path: wire-mesh-worktrees/rust-parity
+          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross_gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p gitiverse-cli -p git-remote-gitiverse
+
+      - name: Package release archive and SHA-256
+        run: |
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/gitiverse" stage/gitiverse
+          cp "target/${{ matrix.target }}/release/git-remote-gitiverse" stage/git-remote-gitiverse
+          chmod +x stage/gitiverse stage/git-remote-gitiverse
+          archive="gitiverse-${{ matrix.asset }}.tar.gz"
+          tar -C stage -czf "dist/$archive" gitiverse git-remote-gitiverse
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$archive" > "$archive.sha256")
+          else
+            (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+          fi
+
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset }}
+          path: public/gitiverse/dist/*
+
+  release:
+    name: Publish GitHub Release and Update Homebrew Tap
+    needs: [ci, build-release]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out gitiverse main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum -c ./*.sha256
+          gh release create "$TAG" ./*.tar.gz ./*.sha256 --repo "${{ github.repository }}" --title "gitiverse $TAG" --generate-notes
+
+      - name: Update Formula/gitiverse.rb and push to main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          macos_arm_sha="$(awk '{print $1}' artifacts/gitiverse-aarch64-macos.tar.gz.sha256)"
+          macos_x86_sha="$(awk '{print $1}' artifacts/gitiverse-x86_64-macos.tar.gz.sha256)"
+          linux_arm_sha="$(awk '{print $1}' artifacts/gitiverse-aarch64-linux.tar.gz.sha256)"
+          linux_x86_sha="$(awk '{print $1}' artifacts/gitiverse-x86_64-linux.tar.gz.sha256)"
+
+          cd repo
+          ./scripts/render-formula.sh "${TAG#v}" "$macos_arm_sha" "$macos_x86_sha" "$linux_arm_sha" "$linux_x86_sha"
+          ruby -c Formula/gitiverse.rb
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/gitiverse.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(homebrew): update formula for $TAG"
+            git push origin HEAD:main
+          fi
