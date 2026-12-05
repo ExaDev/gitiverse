@@ -2,95 +2,139 @@
 
 Decentralised peer-to-peer Git forge built on `wire-mesh`.
 
-`gitiverse` pairs standard Git repositories with cryptographically signed ref snapshots, CRDT-backed collaboration objects (governance, issues, pull requests, and reviews), sandboxed CI check attestations, and capability-based access control over mutual-TLS `wire-mesh` transports and `HubMailbox` store-and-forward relays.
+`gitiverse` is built for developers and teams who want peer-to-peer Git hosting, CRDT-backed issues and pull requests, sandboxed CI check attestations, and private repository sharing without relying on a central server. It pairs standard Git repositories with cryptographically signed ref snapshots, single-use magic-link sharing, and capability-based access control over mutual-TLS `wire-mesh` transports and `HubMailbox` store-and-forward relays.
 
 ## Architecture
 
-- **`gitiverse-core`**: Deterministic identifiers (`RepoId`, `ActorId`), signed repository manifests (`RepoManifest`), monotone signed ref snapshots (`SignedRefMap`), capability evaluation (`evaluate_access`), and wire protocol messages (`GitiverseRequest` / `GitiverseResponse`).
+- **`gitiverse-core`**: Deterministic identifiers (`RepoId`, `ActorId`), signed repository manifests (`RepoManifest`), monotone signed ref snapshots (`SignedRefMap`), capability evaluation (`evaluate_access`), compact `#fragment` invite payloads (`InvitePayload`), and wire protocol messages (`GitiverseRequest` / `GitiverseResponse`).
 - **`gitiverse-git`**: CLI-backed Git object and ref operations (`CliGitStore`), quarantine pack ingestion (`quarantine_ingest`), packfile building (`build_pack`), mergeability checks, diff summaries, and canonical serialisation.
 - **`gitiverse-cob`**: Signed causal DAGs stored under `refs/cobs/*` and folded into strongly eventually consistent governance (`GovernanceState`), issue (`IssueState`), and pull-request (`PatchState`) projections with maintainer quorum checks.
 - **`gitiverse-ci`**: Declarative `.gitiverse/ci.{yml,yaml,toml}` specifications, signed check attestations (`CheckAttestation`), merge-gate enforcement (`evaluate_merge_gate`), container sandbox execution (`ContainerSandbox`), and opt-in allowlisted local execution (`LocalProcessSandbox`).
-- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI, and Unix domain socket IPC (`0600`).
-- **`gitiverse`**: Unified crate exposing the library facade (`core`, `git`, `cob`, `ci`, `node`), the `gitiverse` CLI client/daemon (initialising nodes, managing the background daemon, launching the local Web UI with `gitiverse web`, adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks), and the `git-remote-gitiverse` standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
+- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, encrypted offline private-repository bundles, peer-targeted sync, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), durable invite and revocation stores (`InviteStore` / `RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI (`127.0.0.1:9420`), and Unix domain socket IPC (`0600`).
+- **`gitiverse`**: Unified crate exposing the library facade (`core`, `git`, `cob`, `ci`, `node`), the `gitiverse` CLI client and daemon (`init`, `daemon`, `web`, `id`, `peer`, `repo`, `share`, `join`, `clone`, `invite`, `open`, `install-handler`, `uninstall-handler`, `token`, `issue`, `pr`, `checks`), and the `git-remote-gitiverse` standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
 
 ## Installation
 
-### Homebrew Tap
+### Prerequisites
 
-This repository doubles as a self-hosted Homebrew tap containing `Formula/gitiverse.rb`:
+- Git 2.30+ on `PATH`
+- Rust toolchain (only when building from source or installing via `cargo install`)
+
+### Homebrew Tap (macOS and Linux)
+
+This repository doubles as a self-hosted Homebrew tap containing [Formula/gitiverse.rb](Formula/gitiverse.rb):
 
 ```sh
 brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
 brew install exadev/gitiverse/gitiverse
 ```
 
-To build directly from `main`:
+To build the latest `main` branch from source:
 
 ```sh
 brew install --HEAD exadev/gitiverse/gitiverse
 ```
 
-To run the background node daemon as a Homebrew service:
+To run `gitiverse daemon start` as a managed background service:
 
 ```sh
 brew services start gitiverse
 ```
 
-### crates.io
+### crates.io and Prebuilt Archives
 
-Install both `gitiverse` and `git-remote-gitiverse` binaries directly with Cargo:
+Install published releases of `gitiverse` and `git-remote-gitiverse` from crates.io:
 
 ```sh
 cargo install gitiverse
 ```
 
+Prebuilt binary tarballs (`gitiverse` and `git-remote-gitiverse`) for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux` are attached to each tagged release on [GitHub Releases](https://github.com/ExaDev/gitiverse/releases). To install directly from a local git clone:
+
+```sh
+cargo install --locked --path crates/gitiverse
+```
+
 ## Quick Start
 
-Initialise a node home directory (defaults to `$GITIVERSE_HOME` or `~/.local/share/gitiverse`) and start the daemon:
+Start the node daemon with zero prior setup (`gitiverse daemon start` runs in the foreground, automatically generates an identity under `$GITIVERSE_HOME` or `~/.local/share/gitiverse`, writes default configuration on first run, listens for mTLS peers on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, enables Tailscale and LAN discovery automatically when available, and starts the local Web UI on `http://127.0.0.1:9420/`):
 
 ```sh
-gitiverse init
 gitiverse daemon start
-gitiverse id
 ```
 
-By default, `gitiverse init` configures `0.0.0.0:9418` for direct mTLS peering, enables automatic Tailscale tailnet discovery and UDP multicast LAN discovery, connects resiliently to `wss://mesh.exadev.io/` (any `http://mesh.exadev.io` or `https://...` hub URL is normalised to `wss://`), and upgrades discovered peers to direct mTLS automatically while falling back seamlessly to hub relay and `HubMailbox` store-and-forward when offline or behind NAT.
+Open a second terminal for CLI commands (or run `gitiverse daemon start` via `brew services start gitiverse`), and use `gitiverse daemon status` or `gitiverse daemon stop` to inspect or stop the running daemon.
 
-For isolated, air-gapped, or custom hub setups, pass `--no-hub`, `--no-tailscale`, `--no-lan`, or `--hub <addr>`:
+To write a non-default configuration before running `gitiverse daemon start`, initialise explicitly with `gitiverse init` (supports `--listen`, `--no-web`, `--no-hub`, `--no-tailscale`, `--no-lan`, and `--hub <addr>`):
 
 ```sh
-gitiverse init --no-hub --no-tailscale --listen 127.0.0.1:9418
-gitiverse init --hub http://mesh.exadev.io
+gitiverse init --no-hub --no-tailscale --no-web --listen 127.0.0.1:9418
+gitiverse init --hub wss://hub.example.com/
+gitiverse daemon start
 ```
 
-Create a repository, configure a Git remote, and push commits via `git-remote-gitiverse`:
+### Share a Private Repository in One Command
+
+With a daemon running, run `gitiverse share` inside any committed Git working tree to create a private repository, push all branches and tags, mint a single-use magic link, and publish an encrypted offline bundle to connected `HubMailbox` relays (disable offline mailbox fallback with `--no-offline`):
 
 ```sh
-gitiverse repo create my-repo --description "Peer-to-peer repository"
+gitiverse share
+```
+
+`gitiverse share` prints three link forms carrying the same 128-bit single-use secret solely in the URL `#fragment`:
+
+- **HTTPS launcher link**: `https://exadev.github.io/gitiverse/open#<payload>` (static client-side page offering **Open via `gitiverse://` handler**, **Open in local Web UI**, and a copyable CLI command)
+- **Native URI**: `gitiverse://invite#<payload>`
+- **Local Web UI link**: `http://127.0.0.1:9420/#invite=<payload>`
+
+Your peer can accept the invite and clone into an optional `[DEST]` directory using any of those link forms:
+
+```sh
+gitiverse join 'gitiverse://invite#<payload>'
+# Or pass any invite link, gitiverse://<repo-id>, or bare RepoId directly to clone:
+gitiverse clone 'gitiverse://invite#<payload>'
+```
+
+To make clicked `gitiverse://` links open directly into your local Web UI confirmation prompt, register the OS protocol handler once per machine:
+
+```sh
+gitiverse install-handler
+```
+
+List or revoke active invitations (which also revokes tokens issued from that invite, online and offline):
+
+```sh
+gitiverse invite list
+gitiverse invite revoke <invite-id-hex>
+```
+
+### Manual Git Remote Workflow
+
+For direct control over repository creation, visibility (`--visibility public|private`, defaulting to `public`), and explicit peer connections while a daemon is running:
+
+```sh
+gitiverse repo create my-repo --visibility private --description "Peer-to-peer repository"
+# Copy the printed gitiverse:<repo-id> into git remote add below
+mkdir my-repo && cd my-repo
 git init -b main
+echo "# my-repo" > README.md
 git add . && git commit -m "Initial commit"
 git remote add origin gitiverse://<repo-id>
 git push -u origin main
 ```
 
-When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev.io/`, they discover each other automatically and you can clone directly by repository ID (or connect explicitly over mTLS if preferred):
+When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev.io/`, you can clone directly by repository ID (`gitiverse://<repo-id>`) or target a specific peer (`gitiverse://<peer-actor>/<repo-id>`; run `gitiverse id` on the host machine to display its `ActorId`). For an explicit direct connection over mTLS (default port `9418`), connect before cloning:
 
 ```sh
+gitiverse peer connect 192.0.2.10:9418
 git clone gitiverse://<repo-id>
-# Or connect to an explicit peer address first:
-gitiverse peer connect 127.0.0.1:9418
 ```
 
 ### Local Web UI
 
-To browse repositories, inspect commits and diffs, manage issues and pull requests, view signed CI check attestations, and administer peers and tokens in a browser, launch the embedded pure-Rust Web UI alongside the live daemon (sharing live peer/hub sync state) or standalone:
+The daemon serves the embedded pure-Rust Web UI at `http://127.0.0.1:9420/` by default (`--no-web` disables it). You can also launch the Web UI standalone over local repositories when the daemon is stopped (or started with `--no-web` so port `9420` is free):
 
 ```sh
-# Start the Web UI inside the live daemon so peer/hub sync stays active:
-gitiverse init --web-listen 127.0.0.1:9420
-gitiverse daemon start
-
-# Or serve local repositories, issues, PRs, and checks standalone:
 gitiverse web --listen 127.0.0.1:9420
 ```
 
@@ -103,10 +147,27 @@ cargo build --workspace --bins --locked
 cargo test --workspace --locked
 ```
 
+Compiled binaries are written to `target/debug/gitiverse` and `target/debug/git-remote-gitiverse`.
+
+## Where to Go Next
+
+- Start sharing immediately with `gitiverse daemon start` followed by `gitiverse share` in any committed Git repository.
+- Review the static browser launcher source in [docs/open/index.html](docs/open/index.html) or open `http://127.0.0.1:9420/` while the daemon is running.
+- Explore subcommands and `--json` automation options with `gitiverse --help` and `gitiverse <command> --help`.
+
+## Getting Help
+
+- Run `gitiverse --help` or `gitiverse <command> --help` for usage, flags, and examples.
+- File bug reports or feature requests in [GitHub Issues](https://github.com/ExaDev/gitiverse/issues).
+
 ## Releases, Formula Rendering, and crates.io Publishing
 
-Tagged pushes matching `v*` trigger `.github/workflows/ci.yml` to build archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, publish the GitHub Release, and run `scripts/render-formula.sh` to update `Formula/gitiverse.rb` on `main`.
+Tagged pushes matching `v*` trigger [ci.yml](.github/workflows/ci.yml) to build archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, publish the GitHub Release, and run `scripts/render-formula.sh` to update [Formula/gitiverse.rb](Formula/gitiverse.rb) on `main`.
 
 The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all six publishable workspace crates. On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC is not configured yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse`).
 
 **One-time registration prerequisite:** crates.io trusted publishing configures an existing crate rather than creating new crates, so a brand-new crate's initial release must be published once with a crates.io API token and registered with `ExaDev/gitiverse` (`.github/workflows/ci.yml`) as its trusted publisher before OIDC tag publishing takes over.
+
+## Licence
+
+MIT
