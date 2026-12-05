@@ -65,7 +65,12 @@ jobs:
         run: |
           set -euo pipefail
           ruby -c Formula/gitiverse.rb
-          sh -n scripts/*.sh
+          for s in scripts/*.sh; do
+            case "$(head -n 1 "$s")" in
+              *bash*) bash -n "$s" ;;
+              *) sh -n "$s" ;;
+            esac
+          done
           formula_version="$(sed -nE 's/^[[:space:]]*version "([^"]+)"$/\1/p' Formula/gitiverse.rb)"
           formula_shas=()
           while IFS= read -r sha; do
