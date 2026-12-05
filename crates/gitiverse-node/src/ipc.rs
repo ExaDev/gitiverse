@@ -10,8 +10,8 @@ use gitiverse_cob::{
     VerdictKind,
 };
 use gitiverse_core::{
-    ActorId, MergePolicy, RefUpdate, RepoAction, RepoId, RepoVisibility, SignedRefMap,
-    evaluate_access, repo_scope,
+    ActorId, InvitePayload, MergePolicy, RefUpdate, RepoAction, RepoId, RepoVisibility,
+    SignedRefMap, evaluate_access, repo_scope,
 };
 use gitiverse_git::{GitStore, Oid, RefUpdateSpec};
 use serde::{Deserialize, Serialize};
@@ -25,9 +25,9 @@ use wire_mesh_wire::{decode_exact, to_vec};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
-use crate::identity::{PeerRecord, StoredTokenRecord};
+use crate::identity::{InviteRecord, PeerRecord, StoredTokenRecord};
 use crate::repo_store::EffectiveRepoState;
-use crate::sync::NodeRuntime;
+use crate::sync::{InviteCreateResult, InviteRedeemResult, NodeRuntime};
 
 const MAX_IPC_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
@@ -81,11 +81,15 @@ pub enum IpcRequest {
         repo_id: RepoId,
         sync_if_missing: bool,
         include_cobs: bool,
+        #[serde(default)]
+        peer: Option<ActorId>,
     },
     RepoFetchPack {
         repo_id: RepoId,
         wants: Vec<String>,
         haves: Vec<String>,
+        #[serde(default)]
+        peer: Option<ActorId>,
     },
     RepoPushPack {
         repo_id: RepoId,
@@ -118,6 +122,22 @@ pub enum IpcRequest {
         bearer: Option<ActorId>,
     },
     TokenList,
+    InviteCreate {
+        repo_id: RepoId,
+        capability: String,
+        expires_secs: u64,
+        max_uses: u32,
+        offline_mailbox: bool,
+        #[serde(default)]
+        https_launcher_base: Option<String>,
+    },
+    InviteList,
+    InviteRevoke {
+        invite_id_hex: String,
+    },
+    InviteRedeem {
+        link: String,
+    },
     IssueOpen {
         repo_id: RepoId,
         title: String,
@@ -303,6 +323,10 @@ pub enum IpcPayload {
         token_id_hex: String,
     },
     Tokens(Vec<StoredTokenRecord>),
+    InviteCreated(InviteCreateResult),
+    Invites(Vec<InviteRecord>),
+    InviteRevoked(InviteRecord),
+    InviteRedeemed(InviteRedeemResult),
     Issue(IssueState),
     Issues(Vec<IssueState>),
     Pr(PatchState),
@@ -599,12 +623,16 @@ pub async fn execute_ipc_request(
             repo_id,
             sync_if_missing,
             include_cobs,
+            peer,
         } => {
             if sync_if_missing {
                 let has_connected = !runtime.direct_sessions.read().await.is_empty()
                     || !runtime.hub_sessions.read().await.is_empty();
-                if has_connected || runtime.repos.effective_state(&repo_id).await.is_err() {
-                    let _ = runtime.sync_repo(repo_id, None, None).await;
+                if peer.is_some()
+                    || has_connected
+                    || runtime.repos.effective_state(&repo_id).await.is_err()
+                {
+                    let _ = runtime.sync_repo(repo_id, peer, None).await;
                 }
             }
             let refs = if include_cobs {
@@ -621,6 +649,7 @@ pub async fn execute_ipc_request(
             repo_id,
             wants,
             haves,
+            peer,
         } => {
             // Ensure objects exist locally, syncing from peers/hubs if any want is absent.
             let store = runtime.repos.git_store(&repo_id);
@@ -635,7 +664,7 @@ pub async fn execute_ipc_request(
                 }
             }
             if missing {
-                let _ = runtime.sync_repo(repo_id, None, None).await?;
+                let _ = runtime.sync_repo(repo_id, peer, None).await?;
             }
             let pack = runtime.repos.build_pack(&repo_id, &wants, &haves).await?;
             let refs = runtime.repos.list_git_branch_and_tag_refs(&repo_id).await?;
@@ -900,6 +929,36 @@ pub async fn execute_ipc_request(
             }
         }
         IpcRequest::TokenList => Ok(IpcPayload::Tokens(runtime.tokens.list().await?)),
+        IpcRequest::InviteCreate {
+            repo_id,
+            capability,
+            expires_secs,
+            max_uses,
+            offline_mailbox,
+            https_launcher_base,
+        } => Ok(IpcPayload::InviteCreated(
+            runtime
+                .create_invite(
+                    repo_id,
+                    &capability,
+                    expires_secs,
+                    max_uses,
+                    offline_mailbox,
+                    https_launcher_base.as_deref(),
+                )
+                .await?,
+        )),
+        IpcRequest::InviteList => Ok(IpcPayload::Invites(runtime.invites.list().await?)),
+        IpcRequest::InviteRevoke { invite_id_hex } => Ok(IpcPayload::InviteRevoked(
+            runtime.revoke_invite(&invite_id_hex).await?,
+        )),
+        IpcRequest::InviteRedeem { link } => {
+            let payload = InvitePayload::parse_any_link(&link)
+                .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
+            Ok(IpcPayload::InviteRedeemed(
+                runtime.redeem_invite(&payload).await?,
+            ))
+        }
         IpcRequest::IssueOpen {
             repo_id,
             title,

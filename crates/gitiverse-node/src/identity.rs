@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gitiverse_core::{
-    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, RepoAction, RepoId, scope_matches_repo,
-    verb_satisfies,
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, InvitePayload, RepoAction, RepoId,
+    scope_matches_repo, verb_satisfies,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex as AsyncMutex;
 use wire_mesh_core::adapters::{FsStorage, NodeIdentity, TlsIdentity};
 use wire_mesh_core::domain::revocation::{RevocationCheck, RevocationStore};
 use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
@@ -29,6 +31,7 @@ const TLS_KEY_FILE: &str = "tls.key.der";
 const STORAGE_DIR_NAME: &str = "storage";
 const PEER_KEY_PREFIX: &str = "peers/";
 const TOKEN_KEY_PREFIX: &str = "tokens/";
+const INVITE_KEY_PREFIX: &str = "invites/";
 
 /// Persistent node cryptographic identity unifying ES256 COSE signing and ECDSA P-256 mTLS credentials under one `ActorId`.
 pub struct PersistentIdentity {
@@ -423,6 +426,196 @@ impl TokenStore {
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         Ok(candidates.into_iter().next().map(|(_, _, tok)| tok))
+    }
+}
+
+/// Persisted invitation metadata storing only `sha256(invite_code)` (never the raw secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub invite_id_hex: String,
+    pub code_hash_hex: String,
+    pub repo_id: RepoId,
+    pub capability: String,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+    pub token_ttl_secs: u64,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub revoked: bool,
+    #[serde(default)]
+    pub redeemed_by: Vec<ActorId>,
+    #[serde(default)]
+    pub parent_token_id_hex: Option<String>,
+    #[serde(default)]
+    pub issued_token_ids: Vec<String>,
+}
+
+/// Durable invitation store enforcing constant-time verification and atomic use counting.
+pub struct InviteStore {
+    storage: Arc<dyn KeyValueStorage>,
+    lock: AsyncMutex<()>,
+}
+
+impl InviteStore {
+    #[must_use]
+    pub fn new(storage: Arc<dyn KeyValueStorage>) -> Self {
+        Self {
+            storage,
+            lock: AsyncMutex::new(()),
+        }
+    }
+
+    fn key_for(invite_id_hex: &str) -> String {
+        format!("{INVITE_KEY_PREFIX}{invite_id_hex}.json")
+    }
+
+    /// Creates and persists a new invitation for `invite_code`, storing only its SHA-256 digest.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create(
+        &self,
+        invite_code: &[u8; 16],
+        repo_id: RepoId,
+        capability: String,
+        now_ms: u64,
+        expires_secs: u64,
+        token_ttl_secs: u64,
+        max_uses: u32,
+        parent_token_id_hex: Option<String>,
+    ) -> Result<InviteRecord, NodeError> {
+        if max_uses == 0 {
+            return Err(NodeError::InvalidInput(
+                "invite max_uses must be at least 1".to_owned(),
+            ));
+        }
+        let _guard = self.lock.lock().await;
+        let digest = InvitePayload::invite_code_hash(invite_code);
+        let invite_id_hex = hex::encode(&digest[..16]);
+        let record = InviteRecord {
+            invite_id_hex: invite_id_hex.clone(),
+            code_hash_hex: hex::encode(digest),
+            repo_id,
+            capability,
+            created_ms: now_ms,
+            expires_ms: now_ms.saturating_add(expires_secs.saturating_mul(1_000)),
+            token_ttl_secs,
+            max_uses,
+            uses: 0,
+            revoked: false,
+            redeemed_by: Vec::new(),
+            parent_token_id_hex,
+            issued_token_ids: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        self.storage
+            .set(&Self::key_for(&invite_id_hex), bytes)
+            .await?;
+        Ok(record)
+    }
+
+    pub async fn get(&self, invite_id_hex: &str) -> Result<Option<InviteRecord>, NodeError> {
+        let Some(raw) = self.storage.get(&Self::key_for(invite_id_hex)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    pub async fn list(&self) -> Result<Vec<InviteRecord>, NodeError> {
+        let keys = self.storage.keys(INVITE_KEY_PREFIX).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(raw) = self.storage.get(&key).await? {
+                let rec: InviteRecord = serde_json::from_slice(&raw)?;
+                out.push(rec);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        Ok(out)
+    }
+
+    pub async fn revoke(&self, invite_id_hex: &str) -> Result<InviteRecord, NodeError> {
+        let _guard = self.lock.lock().await;
+        let mut rec = self
+            .get(invite_id_hex)
+            .await?
+            .ok_or_else(|| NodeError::NotFound(format!("invite {invite_id_hex} not found")))?;
+        rec.revoked = true;
+        let bytes = serde_json::to_vec(&rec)?;
+        self.storage
+            .set(&Self::key_for(invite_id_hex), bytes)
+            .await?;
+        Ok(rec)
+    }
+
+    /// Atomically verifies `invite_code` in constant time, enforces expiry/revocation/max_uses, and consumes one use.
+    pub async fn redeem(
+        &self,
+        repo_id: RepoId,
+        invite_code: &[u8],
+        redeemer: ActorId,
+        now_ms: u64,
+    ) -> Result<InviteRecord, NodeError> {
+        let code: [u8; 16] = invite_code
+            .try_into()
+            .map_err(|_| NodeError::AccessDenied("invalid invite code length".to_owned()))?;
+        let digest = InvitePayload::invite_code_hash(&code);
+        let invite_id_hex = hex::encode(&digest[..16]);
+
+        let _guard = self.lock.lock().await;
+        let mut rec = self
+            .get(&invite_id_hex)
+            .await?
+            .ok_or_else(|| NodeError::AccessDenied("invalid or unknown invite".to_owned()))?;
+        let expected_hash = hex::decode(&rec.code_hash_hex)
+            .map_err(|e| NodeError::InvalidInput(format!("corrupt invite digest: {e}")))?;
+        if expected_hash.len() != digest.len() || !bool::from(expected_hash.ct_eq(&digest)) {
+            return Err(NodeError::AccessDenied("invalid invite secret".to_owned()));
+        }
+        if rec.repo_id != repo_id {
+            return Err(NodeError::AccessDenied(
+                "invite does not match target repository".to_owned(),
+            ));
+        }
+        if rec.revoked {
+            return Err(NodeError::AccessDenied(
+                "invite has been revoked".to_owned(),
+            ));
+        }
+        if now_ms >= rec.expires_ms {
+            return Err(NodeError::AccessDenied("invite has expired".to_owned()));
+        }
+        if rec.uses >= rec.max_uses {
+            return Err(NodeError::AccessDenied(
+                "invite has reached its maximum uses".to_owned(),
+            ));
+        }
+        rec.uses = rec.uses.saturating_add(1);
+        if !rec.redeemed_by.contains(&redeemer) {
+            rec.redeemed_by.push(redeemer);
+        }
+        let bytes = serde_json::to_vec(&rec)?;
+        self.storage
+            .set(&Self::key_for(&invite_id_hex), bytes)
+            .await?;
+        Ok(rec)
+    }
+
+    pub async fn record_issued_token(
+        &self,
+        invite_id_hex: &str,
+        token_id_hex: String,
+    ) -> Result<(), NodeError> {
+        let _guard = self.lock.lock().await;
+        let Some(mut rec) = self.get(invite_id_hex).await? else {
+            return Ok(());
+        };
+        if !rec.issued_token_ids.contains(&token_id_hex) {
+            rec.issued_token_ids.push(token_id_hex);
+            let bytes = serde_json::to_vec(&rec)?;
+            self.storage
+                .set(&Self::key_for(invite_id_hex), bytes)
+                .await?;
+        }
+        Ok(())
     }
 }
 

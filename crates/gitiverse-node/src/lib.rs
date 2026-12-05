@@ -21,8 +21,8 @@ pub use config::{
 pub use daemon::{DaemonHandle, NodeDaemon};
 pub use error::NodeError;
 pub use identity::{
-    PeerDirectoryStore, PeerRecord, PersistentIdentity, StoredTokenRecord, TokenStore,
-    load_revocation_store, open_fs_storage, storage_dir,
+    InviteRecord, InviteStore, PeerDirectoryStore, PeerRecord, PersistentIdentity,
+    StoredTokenRecord, TokenStore, load_revocation_store, open_fs_storage, storage_dir,
 };
 pub use ipc::{
     CheckRunSummary, DaemonStatus, IdentitySummary, IpcPayload, IpcRequest, IpcResponse,
@@ -30,9 +30,9 @@ pub use ipc::{
 };
 pub use repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 pub use sync::{
-    MailboxEntry, ManagedHubSession, ManagedPeerSession, NodeRuntime, PeerRoute,
-    extract_dialable_advert_addresses, filter_hub_advert_addresses, filter_unspecified_addresses,
-    parse_peer_address,
+    InviteCreateResult, InviteRedeemResult, MailboxEntry, ManagedHubSession, ManagedPeerSession,
+    NodeRuntime, PeerRoute, extract_dialable_advert_addresses, filter_hub_advert_addresses,
+    filter_unspecified_addresses, parse_peer_address,
 };
 pub use tailscale::{
     CliTailscaleProvider, TailscalePeer, TailscaleProvider, TailscaleSnapshot,

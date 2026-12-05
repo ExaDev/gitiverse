@@ -16,15 +16,18 @@ gitiverse-cob = { workspace = true }
 gitiverse-ci = { workspace = true }
 wire-mesh-core = { workspace = true, features = ["net", "fs", "tls", "websocket", "lan-discovery"] }
 wire-mesh-wire = { workspace = true }
+aes-gcm = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 futures-core = { workspace = true }
 hex = { workspace = true }
+hkdf = { workspace = true }
 minicbor = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

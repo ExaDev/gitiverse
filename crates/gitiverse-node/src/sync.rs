@@ -4,16 +4,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use gitiverse_ci::CheckAttestation;
+use gitiverse_cob::{Dag, DagOp, GovernanceAction, GovernanceState};
 use gitiverse_core::{
-    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, DOMAIN_ID, GitiverseRequest,
-    GitiverseResponse, PROTOCOL_VERSION, RefUpdate, RepoAction, RepoId, RepoManifest,
-    RepoVisibility, SignedRefMap, evaluate_access, repo_scope,
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, DEFAULT_HTTPS_LAUNCHER_BASE, DOMAIN_ID,
+    GitiverseRequest, GitiverseResponse, INVITE_LINK_VERSION, InvitePayload, PROTOCOL_VERSION,
+    RefUpdate, RepoAction, RepoId, RepoManifest, RepoVisibility, SignedRefMap, evaluate_access,
+    repo_scope, scope_matches_repo,
 };
 use gitiverse_git::{GitStore, Oid, RefUpdateSpec};
+use hkdf::Hkdf;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot, watch};
-use wire_mesh_core::adapters::{FsStorage, SystemClock, TlsTransport, WsTransport};
+use wire_mesh_core::adapters::{FsStorage, NodeIdentity, SystemClock, TlsTransport, WsTransport};
 use wire_mesh_core::domain::BulkSource;
 use wire_mesh_core::domain::bulk::{
     BulkConnection, BulkOfferDecision, BulkOpenOptions, BulkReceiveResult, BulkReceiver,
@@ -44,7 +51,8 @@ use wire_mesh_core::domain::session::{
     BulkFrame, DataFrame, GossipConfig, HANDSHAKE_TIMEOUT, HandlerRegistry, IncomingManageRequest,
     ManageRequestHandler, Session, SessionEvent, SessionOptions,
 };
-use wire_mesh_core::ports::{Clock, Connection, CoreError, KeyValueStorage, Transport};
+use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
+use wire_mesh_core::ports::{Clock, Connection, CoreError, Identity, KeyValueStorage, Transport};
 use wire_mesh_wire::data::{DataEntriesFrame, DataRequestFrame};
 use wire_mesh_wire::identity::DeviceId;
 use wire_mesh_wire::management::{
@@ -54,11 +62,16 @@ use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb, CoseSign1};
 use wire_mesh_wire::transport::PeerAdvert;
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{decode_exact, to_vec};
+use zeroize::Zeroizing;
 
-use crate::config::{NodeConfig, extract_host_and_port, is_loopback_hub, normalize_hub_url};
+use crate::config::{
+    DEFAULT_PUBLIC_HUB, DEFAULT_WEB_LISTEN_ADDR, NodeConfig, extract_host_and_port,
+    is_loopback_hub, normalize_hub_url,
+};
 use crate::error::NodeError;
 use crate::identity::{
-    PeerDirectoryStore, PersistentIdentity, TokenStore, load_revocation_store, open_fs_storage,
+    InviteRecord, InviteStore, PeerDirectoryStore, PersistentIdentity, TokenStore,
+    load_revocation_store, open_fs_storage,
 };
 use crate::repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 use crate::tailscale::is_tailscale_address;
@@ -99,6 +112,47 @@ pub enum MailboxEntry {
     Revocation {
         entry_cbor_hex: String,
     },
+    EncryptedRepoBundle {
+        invite_id_hex: String,
+        nonce_hex: String,
+        ciphertext_hex: String,
+    },
+}
+
+/// Newly created magic-link invite metadata and rendered URLs returned by `NodeRuntime::create_invite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteCreateResult {
+    pub record: InviteRecord,
+    pub payload_fragment: String,
+    pub uri: String,
+    pub local_web_url: String,
+    pub https_launcher_url: String,
+}
+
+/// Outcome of redeeming a magic-link invitation and syncing the target repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRedeemResult {
+    pub repo: EffectiveRepoState,
+    pub capability: String,
+    pub peer_actor: ActorId,
+    pub redeemed_via: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedCobOps {
+    kind: String,
+    object_id: String,
+    ops_json: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedPrivateRepoBundle {
+    manifest_cbor_hex: String,
+    signed_refs_cbor_hex: Option<String>,
+    pack_bytes_hex: String,
+    cob_ops: Vec<SealedCobOps>,
+    parent_token_cbor_hex: String,
+    ephemeral_es256_secret_hex: String,
 }
 
 /// Active direct peer session and its bulk-transfer link state.
@@ -193,6 +247,7 @@ pub struct NodeRuntime {
     pub storage: Arc<FsStorage>,
     pub peers: PeerDirectoryStore,
     pub tokens: TokenStore,
+    pub invites: InviteStore,
     pub revocations: Arc<RevocationStore>,
     pub repos: Arc<RepoStore>,
     pub bulk_receiver: BulkReceiver,
@@ -218,6 +273,7 @@ impl NodeRuntime {
             Arc::clone(&storage) as Arc<dyn KeyValueStorage>;
         let peers = PeerDirectoryStore::new(Arc::clone(&storage_dyn));
         let tokens = TokenStore::new(Arc::clone(&storage_dyn));
+        let invites = InviteStore::new(Arc::clone(&storage_dyn));
         let revocations =
             load_revocation_store(Arc::clone(&storage_dyn), &*identity.node_identity()).await?;
         let repos = Arc::new(
@@ -238,6 +294,7 @@ impl NodeRuntime {
             storage,
             peers,
             tokens,
+            invites,
             revocations,
             repos,
             bulk_receiver,
@@ -453,6 +510,65 @@ impl NodeRuntime {
             }
         };
 
+        if let GitiverseRequest::InviteRedeem {
+            repo_id,
+            invite_code,
+        } = parsed
+        {
+            let Some(caller_dev) = caller else {
+                return error_outcome("unauthorized", "missing authenticated caller identity");
+            };
+            let caller_actor = ActorId(caller_dev);
+            let state = match self.repos.effective_state(&repo_id).await {
+                Ok(st) => st,
+                Err(NodeError::RepoNotFound(msg)) => return error_outcome("not_found", &msg),
+                Err(err) => return error_outcome("internal", &err.to_string()),
+            };
+            if !state.authorities().contains(&self.actor_id()) {
+                return error_outcome("denied", "local node is not a repository authority");
+            }
+            let record = match self
+                .invites
+                .redeem(
+                    repo_id,
+                    &invite_code,
+                    caller_actor,
+                    self.clock.now_unix_ms(),
+                )
+                .await
+            {
+                Ok(rec) => rec,
+                Err(NodeError::AccessDenied(msg)) => return error_outcome("denied", &msg),
+                Err(NodeError::NotFound(msg)) => return error_outcome("not_found", &msg),
+                Err(err) => return error_outcome("internal", &err.to_string()),
+            };
+            let (token_id, token) = match self
+                .mint_repo_token(
+                    repo_id,
+                    caller_actor,
+                    &record.capability,
+                    record.token_ttl_secs,
+                    Some(0),
+                )
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => return error_outcome("internal", &err.to_string()),
+            };
+            let _ = self
+                .invites
+                .record_issued_token(&record.invite_id_hex, hex::encode(&token_id))
+                .await;
+            return ManageOutcome::Ok(
+                GitiverseResponse::InviteRedeem {
+                    repo_id,
+                    granted_token_cbor: to_vec(&token),
+                    capability: record.capability,
+                }
+                .to_manage_ok(),
+            );
+        }
+
         if let Err(outcome) = self
             .authorise_repo_action(
                 parsed.repo_id(),
@@ -617,6 +733,9 @@ impl NodeRuntime {
                     accepted: true,
                 })
             }
+            GitiverseRequest::InviteRedeem { .. } => Err(NodeError::InvalidInput(
+                "invite.redeem must be handled without token pre-authorisation".to_owned(),
+            )),
         }
     }
 
@@ -1467,6 +1586,9 @@ impl NodeRuntime {
                     .admit_and_persist(&*self.identity.node_identity(), rev)
                     .await;
             }
+            MailboxEntry::EncryptedRepoBundle { .. } => {
+                // Sealed invite bundles stay inert in raw storage until decrypted with an explicit magic link.
+            }
         }
         Ok(())
     }
@@ -2125,7 +2247,7 @@ impl NodeRuntime {
         self.repos.effective_state(&repo_id).await
     }
 
-    /// Synchronises `repo_id` from `preferred_peer`, connected peers, relayed peers, or hub mailboxes.
+    /// Synchronises `repo_id` from `preferred_peer`, recorded peer/token targets, or discovery fallback for unknown public repos.
     pub async fn sync_repo(
         &self,
         repo_id: RepoId,
@@ -2135,13 +2257,17 @@ impl NodeRuntime {
         if let Some(peer) = preferred_peer {
             if let Some(route) = self.resolve_route(&peer).await {
                 match self.sync_from_route(&route, repo_id, explicit_token).await {
-                    Ok(state) => return Ok(state),
+                    Ok(state) => {
+                        let _ = self.repos.record_repo_peer(&repo_id, peer).await;
+                        return Ok(state);
+                    }
                     Err(NodeError::AccessDenied(msg)) => return Err(NodeError::AccessDenied(msg)),
                     Err(err) if matches!(route, PeerRoute::Relayed { .. }) => {
                         let seq = self.pull_mailbox_from_hubs(&peer).await?;
                         if seq > 0
                             && let Ok(state) = self.repos.effective_state(&repo_id).await
                         {
+                            let _ = self.repos.record_repo_peer(&repo_id, peer).await;
                             return Ok(state);
                         }
                         return Err(err);
@@ -2151,6 +2277,7 @@ impl NodeRuntime {
             }
             let _ = self.pull_mailbox_from_hubs(&peer).await?;
             if let Ok(state) = self.repos.effective_state(&repo_id).await {
+                let _ = self.repos.record_repo_peer(&repo_id, peer).await;
                 return Ok(state);
             }
             return Err(NodeError::NotFound(format!(
@@ -2158,12 +2285,88 @@ impl NodeRuntime {
             )));
         }
 
-        let mut routes = Vec::new();
+        let own_actor = self.actor_id();
+        let mut targeted_peers: Vec<ActorId> = self
+            .repos
+            .list_repo_peers(&repo_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| *p != own_actor)
+            .collect();
+        if let Ok(tokens) = self.tokens.list().await {
+            for rec in tokens {
+                let scope = CapabilityScope {
+                    kind: rec.scope_kind,
+                    path: rec.scope_path,
+                };
+                if scope_matches_repo(&scope, &repo_id) {
+                    for candidate in [rec.root_issuer, rec.issuer] {
+                        if candidate != own_actor && !targeted_peers.contains(&candidate) {
+                            targeted_peers.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        let local_state = self.repos.effective_state(&repo_id).await.ok();
+        let local_visibility = local_state.as_ref().map(|s| s.visibility);
+        if let Some(ref st) = local_state {
+            for auth in st.authorities() {
+                if auth != own_actor && !targeted_peers.contains(&auth) {
+                    targeted_peers.push(auth);
+                }
+            }
+        }
+
+        if !targeted_peers.is_empty() || local_visibility == Some(RepoVisibility::Private) {
+            let mut synced = None;
+            let mut first_denied: Option<String> = None;
+            for peer in &targeted_peers {
+                if let Some(route) = self.resolve_route(peer).await {
+                    match self
+                        .sync_from_route(&route, repo_id, explicit_token.clone())
+                        .await
+                    {
+                        Ok(st) => {
+                            let _ = self.repos.record_repo_peer(&repo_id, *peer).await;
+                            synced = Some(st);
+                        }
+                        Err(NodeError::AccessDenied(msg)) if first_denied.is_none() => {
+                            first_denied = Some(msg);
+                        }
+                        _ => {}
+                    }
+                }
+                if local_visibility != Some(RepoVisibility::Private) || synced.is_none() {
+                    let _ = self.pull_mailbox_from_hubs(peer).await;
+                }
+            }
+            if let Some(st) = synced {
+                return Ok(st);
+            }
+            if let Ok(st) = self.repos.effective_state(&repo_id).await {
+                if !targeted_peers.is_empty()
+                    && st.visibility == RepoVisibility::Private
+                    && let Some(msg) = first_denied
+                {
+                    // Preserve local cached state unless no local copy exists at all.
+                    let _ = msg;
+                }
+                return Ok(st);
+            }
+            if let Some(msg) = first_denied {
+                return Err(NodeError::AccessDenied(msg));
+            }
+            return Err(NodeError::RepoNotFound(repo_id.to_string()));
+        }
+
+        let mut routes: Vec<(ActorId, PeerRoute)> = Vec::new();
         {
             let direct = self.direct_sessions.read().await;
             for s in direct.iter() {
-                if !s.is_closed() {
-                    routes.push(PeerRoute::Direct(Arc::clone(s)));
+                if !s.is_closed() && s.peer != own_actor {
+                    routes.push((s.peer, PeerRoute::Direct(Arc::clone(s))));
                 }
             }
         }
@@ -2172,21 +2375,26 @@ impl NodeRuntime {
             for hub in hubs.iter() {
                 for entry in hub.session.directory().await {
                     if entry.device != self.identity.device_id() {
-                        routes.push(PeerRoute::Relayed {
-                            hub: Arc::clone(hub),
-                            target: ActorId(entry.device),
-                        });
+                        let peer = ActorId(entry.device);
+                        routes.push((
+                            peer,
+                            PeerRoute::Relayed {
+                                hub: Arc::clone(hub),
+                                target: peer,
+                            },
+                        ));
                     }
                 }
             }
         }
 
         let mut synced = None;
-        for route in routes {
+        for (peer, route) in routes {
             if let Ok(st) = self
                 .sync_from_route(&route, repo_id, explicit_token.clone())
                 .await
             {
+                let _ = self.repos.record_repo_peer(&repo_id, peer).await;
                 synced = Some(st);
             }
         }
@@ -2527,6 +2735,665 @@ impl NodeRuntime {
             })
             .await;
         Ok(())
+    }
+
+    /// Creates a capability-scoped magic-link invitation for `repo_id`, optionally publishing an AES-256-GCM sealed bundle to connected `HubMailbox`es for offline recipients.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_invite(
+        &self,
+        repo_id: RepoId,
+        capability: &str,
+        expires_secs: u64,
+        max_uses: u32,
+        offline_mailbox: bool,
+        https_launcher_base: Option<&str>,
+    ) -> Result<InviteCreateResult, NodeError> {
+        if !matches!(capability, CAP_READ | CAP_WRITE | CAP_MAINTAIN) {
+            return Err(NodeError::InvalidInput(format!(
+                "invite capability must be read, write, or maintain (got {capability:?})"
+            )));
+        }
+        let state = self.repos.effective_state(&repo_id).await?;
+        if !state.authorities().contains(&self.actor_id()) {
+            return Err(NodeError::AccessDenied(format!(
+                "actor {} is not an authority for {repo_id}",
+                self.actor_id()
+            )));
+        }
+
+        let mut invite_code = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut invite_code);
+
+        let parent_token_id_hex = if offline_mailbox && !self.hub_sessions.read().await.is_empty() {
+            let (_, parent_hex) = self
+                .publish_encrypted_invite_to_mailboxes(
+                    &repo_id,
+                    &invite_code,
+                    capability,
+                    expires_secs,
+                )
+                .await?;
+            Some(parent_hex)
+        } else {
+            None
+        };
+
+        let record = self
+            .invites
+            .create(
+                &invite_code,
+                repo_id,
+                capability.to_owned(),
+                self.clock.now_unix_ms(),
+                expires_secs,
+                expires_secs,
+                max_uses,
+                parent_token_id_hex,
+            )
+            .await?;
+
+        let direct_addr = {
+            let addrs = self.listen_addrs.read().await;
+            filter_unspecified_addresses(&addrs).into_iter().next()
+        };
+        let default_hub_norm = normalize_hub_url(DEFAULT_PUBLIC_HUB);
+        let hub_url = {
+            let hubs = self.hub_sessions.read().await;
+            let live_non_default = hubs
+                .iter()
+                .map(|h| h.address.clone())
+                .find(|a| normalize_hub_url(a) != default_hub_norm);
+            match live_non_default {
+                Some(addr) => Some(addr),
+                None => {
+                    let cfg = self.config.read().await;
+                    cfg.upstream_hubs
+                        .iter()
+                        .map(|h| normalize_hub_url(&parse_peer_address(h).0))
+                        .find(|a| !a.is_empty() && a != &default_hub_norm)
+                }
+            }
+        };
+
+        let payload = InvitePayload::new(
+            repo_id,
+            self.actor_id(),
+            invite_code,
+            direct_addr,
+            hub_url,
+            Some(state.name),
+            Some(capability.to_owned()),
+        );
+        let payload_fragment = payload.encode_fragment();
+        let uri = payload.to_uri();
+        let web_base = {
+            let live_web = self.web_listen_addr.read().await.clone();
+            let cfg_web = self.config.read().await.web_listen_addr.clone();
+            let addr = live_web
+                .or(cfg_web)
+                .unwrap_or_else(|| DEFAULT_WEB_LISTEN_ADDR.to_owned());
+            format!("http://{addr}")
+        };
+        let local_web_url = payload.to_local_web_url(&web_base);
+        let launcher_base = https_launcher_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_HTTPS_LAUNCHER_BASE);
+        let https_launcher_url = payload.to_https_launcher_url(launcher_base);
+
+        Ok(InviteCreateResult {
+            record,
+            payload_fragment,
+            uri,
+            local_web_url,
+            https_launcher_url,
+        })
+    }
+
+    /// Revokes an invitation (preventing further live redemptions) and revokes any sealed offline parent token / issued tokens.
+    pub async fn revoke_invite(&self, invite_id_hex: &str) -> Result<InviteRecord, NodeError> {
+        let record = self.invites.revoke(invite_id_hex).await?;
+        if let Some(ref parent_hex) = record.parent_token_id_hex
+            && let Ok(parent_bytes) = hex::decode(parent_hex)
+        {
+            let _ = self.revoke_token(parent_bytes).await;
+        }
+        for tok_hex in &record.issued_token_ids {
+            if let Ok(tok_bytes) = hex::decode(tok_hex) {
+                let _ = self.revoke_token(tok_bytes).await;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Redeems a parsed magic-link [`InvitePayload`] live over `wire-mesh` `invite.redeem`, falling back to encrypted `HubMailbox` delivery when the sender is offline.
+    pub async fn redeem_invite(
+        self: &Arc<Self>,
+        payload: &InvitePayload,
+    ) -> Result<InviteRedeemResult, NodeError> {
+        if payload.version != INVITE_LINK_VERSION {
+            return Err(NodeError::InvalidInput(format!(
+                "unsupported invite version {}",
+                payload.version
+            )));
+        }
+
+        if payload.peer_actor == self.actor_id() {
+            let repo = self.repos.effective_state(&payload.repo_id).await?;
+            return Ok(InviteRedeemResult {
+                repo,
+                capability: payload
+                    .capability
+                    .clone()
+                    .unwrap_or_else(|| CAP_MAINTAIN.to_owned()),
+                peer_actor: self.actor_id(),
+                redeemed_via: "local".to_owned(),
+            });
+        }
+
+        let peer_addrs = payload
+            .direct_addr
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .collect();
+        let _ = self
+            .peers
+            .upsert_peer(
+                payload.peer_actor,
+                peer_addrs,
+                None,
+                self.clock.now_unix_ms(),
+                None,
+            )
+            .await;
+
+        if let Some(ref raw_hub) = payload.hub_url {
+            let (clean, expected) = parse_peer_address(raw_hub);
+            let norm = normalize_hub_url(&clean);
+            if !norm.is_empty() {
+                let already = self
+                    .hub_sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|h| h.address == norm);
+                if !already {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.connect_hub_resolved(&norm, expected),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if self.resolve_route(&payload.peer_actor).await.is_none()
+            && let Some(ref addr) = payload.direct_addr
+        {
+            let _ = tokio::time::timeout(
+                AUTO_DIAL_TIMEOUT,
+                self.connect_peer(addr, Some(payload.peer_actor)),
+            )
+            .await;
+        }
+
+        // When connecting asynchronously to configured upstream hubs on daemon startup, give the initial directory sync a brief window.
+        if self.resolve_route(&payload.peer_actor).await.is_none()
+            && self.hub_sessions.read().await.is_empty()
+            && !self.config.read().await.upstream_hubs.is_empty()
+        {
+            for _ in 0..40 {
+                if self.resolve_route(&payload.peer_actor).await.is_some()
+                    || !self.hub_sessions.read().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        if let Some(route) = self.resolve_route(&payload.peer_actor).await {
+            let req = GitiverseRequest::InviteRedeem {
+                repo_id: payload.repo_id,
+                invite_code: payload.invite_code.to_vec(),
+            };
+            match self
+                .send_manage(
+                    &route,
+                    req.to_manage_command(),
+                    repo_scope(&payload.repo_id),
+                    None,
+                )
+                .await
+            {
+                Ok(outcome) => match parse_gitiverse_outcome(outcome) {
+                    Ok(GitiverseResponse::InviteRedeem {
+                        repo_id,
+                        granted_token_cbor,
+                        capability,
+                    }) => {
+                        if repo_id != payload.repo_id {
+                            return Err(NodeError::Sync(
+                                "invite response repo_id mismatch".to_owned(),
+                            ));
+                        }
+                        let token: CoseSign1 = decode_exact(&granted_token_cbor)?;
+                        let verdict = verify_capability_token(
+                            &*self.identity.node_identity(),
+                            &*self.clock,
+                            &*self.revocations,
+                            &token,
+                            Some(self.identity.device_id()),
+                        )
+                        .await;
+                        let TokenVerdict::Valid { claims, .. } = verdict else {
+                            return Err(NodeError::AccessDenied(
+                                "returned invite capability token failed verification".to_owned(),
+                            ));
+                        };
+                        if !scope_matches_repo(&claims.scope, &payload.repo_id) {
+                            return Err(NodeError::AccessDenied(
+                                "returned invite token scope does not match repository".to_owned(),
+                            ));
+                        }
+                        self.tokens
+                            .verify_and_store(
+                                &token,
+                                &*self.identity.node_identity(),
+                                &*self.clock,
+                                &*self.revocations,
+                            )
+                            .await?;
+                        let _ = self
+                            .repos
+                            .record_repo_peer(&payload.repo_id, payload.peer_actor)
+                            .await;
+                        let repo = self
+                            .sync_repo(payload.repo_id, Some(payload.peer_actor), Some(token))
+                            .await?;
+                        return Ok(InviteRedeemResult {
+                            repo,
+                            capability,
+                            peer_actor: payload.peer_actor,
+                            redeemed_via: "live".to_owned(),
+                        });
+                    }
+                    Err(NodeError::AccessDenied(msg)) => return Err(NodeError::AccessDenied(msg)),
+                    Err(NodeError::NotFound(msg)) => return Err(NodeError::NotFound(msg)),
+                    Err(NodeError::InvalidInput(msg)) => return Err(NodeError::InvalidInput(msg)),
+                    Ok(other) => {
+                        return Err(NodeError::Sync(format!(
+                            "unexpected response to invite.redeem: {}",
+                            other.verb()
+                        )));
+                    }
+                    Err(NodeError::Core(_) | NodeError::Sync(_)) => {
+                        // Fall through to encrypted HubMailbox if sender went offline mid-request.
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(_) => {
+                    // Transport unreachable/timed out; fall through to encrypted HubMailbox.
+                }
+            }
+        }
+
+        self.pull_encrypted_invite_from_mailboxes(payload).await
+    }
+
+    async fn publish_encrypted_invite_to_mailboxes(
+        &self,
+        repo_id: &RepoId,
+        invite_code: &[u8; 16],
+        capability: &str,
+        expires_secs: u64,
+    ) -> Result<(u64, String), NodeError> {
+        let Some(manifest) = self.repos.load_manifest(repo_id).await? else {
+            return Err(NodeError::NotFound(format!(
+                "genesis manifest missing for {repo_id}"
+            )));
+        };
+        let signed_refs = self.repos.latest_signed_refs(repo_id).await?;
+        let refs = self.repos.list_git_branch_and_tag_refs(repo_id).await?;
+        let wants: Vec<String> = refs.values().cloned().collect();
+        let pack_bytes = if wants.is_empty() {
+            Vec::new()
+        } else {
+            self.repos.build_pack(repo_id, &wants, &[]).await?
+        };
+        let mut cob_ops = Vec::new();
+        for kind in [
+            gitiverse_cob::governance::GOVERNANCE_KIND,
+            gitiverse_cob::issue::ISSUE_KIND,
+            gitiverse_cob::patch::PATCH_KIND,
+        ] {
+            for obj_id in self.repos.list_cob_object_ids(repo_id, kind).await? {
+                let (ops_json, _) = self
+                    .repos
+                    .export_cob_ops(repo_id, kind, Some(&obj_id), &[])
+                    .await?;
+                if !ops_json.is_empty() {
+                    cob_ops.push(SealedCobOps {
+                        kind: kind.to_owned(),
+                        object_id: obj_id,
+                        ops_json,
+                    });
+                }
+            }
+        }
+
+        let ephemeral = NodeIdentity::generate_es256();
+        let ephemeral_secret = ephemeral.export_secret();
+        let mut parent_token_id = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut parent_token_id);
+        let now = self.clock.now_unix_ms();
+        let expires = now.saturating_add(expires_secs.saturating_mul(1_000));
+        let parent_token = mint_capability_token(MintCapabilityToken {
+            identity: &*self.identity.node_identity(),
+            clock: &*self.clock,
+            token_id: parent_token_id.clone(),
+            bearer: *ephemeral.device_id(),
+            capability: CapabilityVerb(capability.to_owned()),
+            scope: repo_scope(repo_id),
+            expires,
+            not_before: None,
+            delegations_remaining: Some(1),
+            parent: None,
+            conditions: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await?;
+
+        let bundle = SealedPrivateRepoBundle {
+            manifest_cbor_hex: hex::encode(manifest.encode_cbor()),
+            signed_refs_cbor_hex: signed_refs.map(|sr| hex::encode(to_vec(&sr))),
+            pack_bytes_hex: hex::encode(pack_bytes),
+            cob_ops,
+            parent_token_cbor_hex: hex::encode(to_vec(&parent_token)),
+            ephemeral_es256_secret_hex: hex::encode(ephemeral_secret.as_slice()),
+        };
+        let plaintext = Zeroizing::new(serde_json::to_vec(&bundle)?);
+
+        let invite_id_hex = InvitePayload::invite_id_hex_for_code(invite_code);
+        let key = derive_invite_bundle_key(invite_code, repo_id, &self.actor_id())?;
+        let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+            .map_err(|e| NodeError::Config(format!("invalid AES-256-GCM key: {e}")))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: invite_id_hex.as_bytes(),
+                },
+            )
+            .map_err(|e| {
+                NodeError::Sync(format!("failed to encrypt private mailbox bundle: {e}"))
+            })?;
+
+        let seq = self
+            .append_and_flush_mailbox(MailboxEntry::EncryptedRepoBundle {
+                invite_id_hex,
+                nonce_hex: hex::encode(nonce_bytes),
+                ciphertext_hex: hex::encode(ciphertext),
+            })
+            .await?;
+        Ok((seq, hex::encode(parent_token_id)))
+    }
+
+    async fn pull_encrypted_invite_from_mailboxes(
+        &self,
+        payload: &InvitePayload,
+    ) -> Result<InviteRedeemResult, NodeError> {
+        if self.hub_sessions.read().await.is_empty() {
+            return Err(NodeError::NotFound(format!(
+                "sender {} is offline and no relay hub is connected",
+                payload.peer_actor
+            )));
+        }
+        let _ = self.pull_mailbox_from_hubs(&payload.peer_actor).await?;
+        let raw_entries =
+            read_entries(&*self.storage, payload.peer_actor.as_device_id(), 0).await?;
+        let target_id = payload.invite_id_hex();
+        let mut matched_bundle: Option<(String, String)> = None;
+        for raw in raw_entries.into_iter().rev() {
+            if let Ok(MailboxEntry::EncryptedRepoBundle {
+                invite_id_hex,
+                nonce_hex,
+                ciphertext_hex,
+            }) = serde_json::from_slice::<MailboxEntry>(&raw)
+                && invite_id_hex == target_id
+            {
+                matched_bundle = Some((nonce_hex, ciphertext_hex));
+                break;
+            }
+        }
+        let Some((nonce_hex, ciphertext_hex)) = matched_bundle else {
+            return Err(NodeError::NotFound(format!(
+                "sender {} is offline and no encrypted invite bundle was found",
+                payload.peer_actor
+            )));
+        };
+
+        let nonce_bytes = hex::decode(&nonce_hex)
+            .map_err(|e| NodeError::InvalidInput(format!("invalid bundle nonce hex: {e}")))?;
+        if nonce_bytes.len() != 12 {
+            return Err(NodeError::InvalidInput(
+                "encrypted invite bundle nonce must be 12 bytes".to_owned(),
+            ));
+        }
+        let ciphertext = hex::decode(&ciphertext_hex)
+            .map_err(|e| NodeError::InvalidInput(format!("invalid bundle ciphertext hex: {e}")))?;
+
+        let key =
+            derive_invite_bundle_key(&payload.invite_code, &payload.repo_id, &payload.peer_actor)?;
+        let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+            .map_err(|e| NodeError::Config(format!("invalid AES-256-GCM key: {e}")))?;
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext.as_slice(),
+                        aad: target_id.as_bytes(),
+                    },
+                )
+                .map_err(|_| {
+                    NodeError::AccessDenied(
+                        "failed to decrypt private invite bundle with magic link secret".to_owned(),
+                    )
+                })?,
+        );
+        let bundle: SealedPrivateRepoBundle = serde_json::from_slice(plaintext.as_slice())?;
+
+        let manifest_bytes = hex::decode(&bundle.manifest_cbor_hex)
+            .map_err(|e| NodeError::InvalidInput(format!("invalid manifest hex: {e}")))?;
+        let manifest: RepoManifest = decode_exact(&manifest_bytes)?;
+        manifest.verify(&*self.identity.node_identity()).await?;
+        if manifest.repo_id() != payload.repo_id {
+            return Err(NodeError::AccessDenied(
+                "encrypted bundle manifest repo_id does not match magic link".to_owned(),
+            ));
+        }
+
+        let mut allowed_authorities = vec![manifest.founder];
+        for m in &manifest.maintainers {
+            if !allowed_authorities.contains(m) {
+                allowed_authorities.push(*m);
+            }
+        }
+        if !allowed_authorities.contains(&payload.peer_actor) {
+            let mut gov_dag = Dag::new();
+            for cob in &bundle.cob_ops {
+                if cob.kind == gitiverse_cob::governance::GOVERNANCE_KIND {
+                    for raw_op in &cob.ops_json {
+                        let op: DagOp<GovernanceAction> = serde_json::from_slice(raw_op)?;
+                        gov_dag
+                            .insert_verified(
+                                op,
+                                &*self.identity.node_identity(),
+                                Some(&payload.repo_id),
+                                Some(gitiverse_cob::governance::GOVERNANCE_KIND),
+                            )
+                            .await?;
+                    }
+                }
+            }
+            if !gov_dag.is_empty() {
+                let gov_state = GovernanceState::from_dag(&gov_dag, Some(manifest.founder))?;
+                for m in gov_state.maintainers {
+                    if !allowed_authorities.contains(&m) {
+                        allowed_authorities.push(m);
+                    }
+                }
+            }
+        }
+        if !allowed_authorities.contains(&payload.peer_actor) {
+            return Err(NodeError::AccessDenied(
+                "invite peer_actor is not a repository authority".to_owned(),
+            ));
+        }
+
+        let parent_token_bytes = hex::decode(&bundle.parent_token_cbor_hex)
+            .map_err(|e| NodeError::InvalidInput(format!("invalid parent token hex: {e}")))?;
+        let parent_token: CoseSign1 = decode_exact(&parent_token_bytes)?;
+        let eph_secret = Zeroizing::new(
+            hex::decode(&bundle.ephemeral_es256_secret_hex).map_err(|e| {
+                NodeError::InvalidInput(format!("invalid ephemeral secret hex: {e}"))
+            })?,
+        );
+        let ephemeral = NodeIdentity::from_es256_secret(eph_secret.as_slice())?;
+
+        let parent_verdict = verify_capability_token(
+            &*self.identity.node_identity(),
+            &*self.clock,
+            &*self.revocations,
+            &parent_token,
+            Some(*ephemeral.device_id()),
+        )
+        .await;
+        let TokenVerdict::Valid {
+            claims: parent_claims,
+            root_issuer,
+            ..
+        } = parent_verdict
+        else {
+            return Err(NodeError::AccessDenied(
+                "offline invite capability has expired or been revoked".to_owned(),
+            ));
+        };
+        let root_actor = ActorId(root_issuer);
+        if !allowed_authorities.contains(&root_actor) {
+            return Err(NodeError::AccessDenied(
+                "offline invite token root issuer is not a repository authority".to_owned(),
+            ));
+        }
+        if !scope_matches_repo(&parent_claims.scope, &payload.repo_id) {
+            return Err(NodeError::AccessDenied(
+                "offline invite token scope does not match repository".to_owned(),
+            ));
+        }
+
+        let mut child_id = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut child_id);
+        let child_token = mint_capability_token(MintCapabilityToken {
+            identity: &ephemeral,
+            clock: &*self.clock,
+            token_id: child_id,
+            bearer: self.identity.device_id(),
+            capability: parent_claims.capability.clone(),
+            scope: repo_scope(&payload.repo_id),
+            expires: parent_claims.expires,
+            not_before: None,
+            delegations_remaining: Some(0),
+            parent: Some(&parent_token),
+            conditions: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await?;
+        self.tokens
+            .verify_and_store(
+                &child_token,
+                &*self.identity.node_identity(),
+                &*self.clock,
+                &*self.revocations,
+            )
+            .await?;
+
+        self.repos.admit_manifest(manifest).await?;
+        let pack_bytes = if bundle.pack_bytes_hex.is_empty() {
+            Vec::new()
+        } else {
+            hex::decode(&bundle.pack_bytes_hex)
+                .map_err(|e| NodeError::InvalidInput(format!("invalid pack hex: {e}")))?
+        };
+        if let Some(sr_hex) = bundle.signed_refs_cbor_hex {
+            let sr_bytes = hex::decode(&sr_hex)
+                .map_err(|e| NodeError::InvalidInput(format!("invalid signed_refs hex: {e}")))?;
+            let signed_refs: SignedRefMap = decode_exact(&sr_bytes)?;
+            let _ = self
+                .repos
+                .apply_replicated_refs(&payload.repo_id, &pack_bytes, signed_refs)
+                .await?;
+        } else if !pack_bytes.is_empty() {
+            let _ = gitiverse_git::quarantine_ingest(
+                &self.repos.git_dir(&payload.repo_id),
+                &pack_bytes,
+                &[],
+            )
+            .await?;
+        }
+
+        for cob in bundle
+            .cob_ops
+            .iter()
+            .filter(|c| c.kind == gitiverse_cob::governance::GOVERNANCE_KIND)
+        {
+            let _ = self
+                .repos
+                .merge_cob_ops(
+                    &payload.repo_id,
+                    &cob.kind,
+                    Some(&cob.object_id),
+                    &cob.ops_json,
+                )
+                .await?;
+        }
+        for cob in bundle
+            .cob_ops
+            .iter()
+            .filter(|c| c.kind != gitiverse_cob::governance::GOVERNANCE_KIND)
+        {
+            let _ = self
+                .repos
+                .merge_cob_ops(
+                    &payload.repo_id,
+                    &cob.kind,
+                    Some(&cob.object_id),
+                    &cob.ops_json,
+                )
+                .await?;
+        }
+
+        let _ = self
+            .repos
+            .record_repo_peer(&payload.repo_id, payload.peer_actor)
+            .await;
+        let repo = self.repos.effective_state(&payload.repo_id).await?;
+        Ok(InviteRedeemResult {
+            repo,
+            capability: parent_claims.capability.0,
+            peer_actor: payload.peer_actor,
+            redeemed_via: "offline_mailbox".to_owned(),
+        })
     }
 
     /// Submits a signed [`CheckAttestation`] to a peer via `checks.attest`.
@@ -2911,6 +3778,21 @@ fn cbor_ref_updates(val: Option<&CborValue>) -> Result<Vec<RefUpdate>, String> {
         out.push(upd);
     }
     Ok(out)
+}
+
+fn derive_invite_bundle_key(
+    invite_code: &[u8; 16],
+    repo_id: &RepoId,
+    peer_actor: &ActorId,
+) -> Result<Zeroizing<[u8; 32]>, NodeError> {
+    let mut salt = [0u8; RepoId::SIZE + ActorId::SIZE];
+    salt[..RepoId::SIZE].copy_from_slice(repo_id.as_bytes());
+    salt[RepoId::SIZE..].copy_from_slice(peer_actor.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(&salt), invite_code);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(b"gitiverse-private-invite-v1", okm.as_mut())
+        .map_err(|e| NodeError::Config(format!("HKDF key derivation failed: {e}")))?;
+    Ok(okm)
 }
 
 /// Formats a [`TransferId`] helper re-export for logging/diagnostics.
