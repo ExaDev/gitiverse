@@ -6,11 +6,11 @@ Decentralised peer-to-peer Git forge built on `wire-mesh`.
 
 ## Architecture
 
-- **`gitiverse-core`**: Deterministic identifiers (`RepoId`, `ActorId`), signed repository manifests (`RepoManifest`), monotone signed ref snapshots (`SignedRefMap`), capability evaluation (`evaluate_access`), compact `#fragment` invite payloads (`InvitePayload`), and wire protocol messages (`GitiverseRequest` / `GitiverseResponse`).
+- **`gitiverse-core`**: Deterministic identifiers (`RepoId`, `ActorId`), signed repository manifests (`RepoManifest`), monotone signed ref snapshots (`SignedRefMap` with optional offline COSE `writer_token`), capability evaluation (`evaluate_access`, including native mTLS repo-authority grants), compact `#fragment` invite payloads (`InvitePayload`), and wire protocol messages (`GitiverseRequest` / `GitiverseResponse`).
 - **`gitiverse-git`**: CLI-backed Git object and ref operations (`CliGitStore`), quarantine pack ingestion (`quarantine_ingest`), packfile building (`build_pack`), mergeability checks, diff summaries, and canonical serialisation.
 - **`gitiverse-cob`**: Signed causal DAGs stored under `refs/cobs/*` and folded into strongly eventually consistent governance (`GovernanceState`), issue (`IssueState`), and pull-request (`PatchState`) projections with maintainer quorum checks.
 - **`gitiverse-ci`**: Declarative `.gitiverse/ci.{yml,yaml,toml}` specifications, signed check attestations (`CheckAttestation`), merge-gate enforcement (`evaluate_merge_gate`), container sandbox execution (`ContainerSandbox`), and opt-in allowlisted local execution (`LocalProcessSandbox`).
-- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, encrypted offline private-repository bundles, peer-targeted sync, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), durable invite and revocation stores (`InviteStore` / `RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI (`127.0.0.1:9420`), and Unix domain socket IPC (`0600`).
+- **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, end-to-end encrypted offline invite bundles and private `HubMailbox` updates (`EncryptedPrivateUpdate`), transitive peer discovery, non-destructive multi-writer ref convergence (`refs/peers/<signer>/heads/<branch>`), event-driven background sync gossip, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), durable invite and revocation stores (`InviteStore` / `RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI (`127.0.0.1:9420`), and Unix domain socket IPC (`0600`).
 - **`gitiverse`**: Unified crate exposing the library facade (`core`, `git`, `cob`, `ci`, `node`), the `gitiverse` CLI client and daemon (`init`, `daemon`, `web`, `id`, `peer`, `repo`, `share`, `join`, `clone`, `invite`, `open`, `install-handler`, `uninstall-handler`, `token`, `issue`, `pr`, `checks`), and the `git-remote-gitiverse` standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
 
 ## Installation
@@ -87,13 +87,21 @@ gitiverse share
 - **Native URI**: `gitiverse://invite#<payload>`
 - **Local Web UI link**: `http://127.0.0.1:9420/#invite=<payload>`
 
-Your peer can accept the invite and clone into an optional `[DEST]` directory using any of those link forms:
+Your peer can accept the invite and configure a peer-agnostic `gitiverse://<repo-id>` remote in `[DEST]` using any of those link forms (supporting multi-peer failover and encrypted private `HubMailbox` store-and-forward sync when an inviter later goes offline):
 
 ```sh
 gitiverse join 'gitiverse://invite#<payload>'
 # Or pass any invite link, gitiverse://<repo-id>, or bare RepoId directly to clone:
 gitiverse clone 'gitiverse://invite#<payload>'
 ```
+
+To allow non-maintainer collaborators to onboard further collaborators (`--cap write` / `read` / `maintain`) without requiring the original inviter to remain online, pass `--delegations <N>` (`1` for live re-sharing, `2` to include offline encrypted `HubMailbox` invites):
+
+```sh
+gitiverse share --cap write --delegations 1
+```
+
+Repository maintainers can also promote peers directly (`gitiverse repo maintainer add <repo-id> <actor-id>`), authorising them without a delegation hop limit. Diverged concurrent pushes preserve every collaborator's commits non-destructively under `refs/peers/<signer>/heads/<branch>` so another peer's work is never overwritten, and the interactive daemon synchronises known repositories automatically on peer directory changes, mailbox notices, and periodic intervals.
 
 To make clicked `gitiverse://` links open directly into your local Web UI confirmation prompt, register the OS protocol handler once per machine:
 

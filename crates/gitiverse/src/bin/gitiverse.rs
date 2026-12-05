@@ -126,6 +126,9 @@ struct ShareArgs {
     /// Maximum number of times the invite link can be redeemed.
     #[arg(long, default_value_t = 1)]
     max_uses: u32,
+    /// Further downstream invite delegations allowed per recipient (`1` for live re-sharing, `2` for offline mailbox re-sharing).
+    #[arg(long, default_value_t = 0)]
+    delegations: u64,
     /// Disable publishing an encrypted offline bundle to connected HubMailboxes.
     #[arg(long)]
     no_offline: bool,
@@ -1545,6 +1548,7 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
             capability: args.cap.as_verb().to_owned(),
             expires_secs: args.expires_secs,
             max_uses: args.max_uses,
+            delegations_remaining: Some(args.delegations),
             offline_mailbox: !args.no_offline,
             https_launcher_base: args.https_base,
         },
@@ -1575,7 +1579,7 @@ async fn redeem_and_maybe_clone(
         let dir = dest.unwrap_or_else(|| {
             PathBuf::from(sanitise_clone_dir_name(&res.repo.name, &res.repo.repo_id))
         });
-        let remote_url = format!("gitiverse://{}/{}", res.peer_actor, res.repo.repo_id);
+        let remote_url = format!("gitiverse://{}", res.repo.repo_id);
         run_git_clone(data_dir, &remote_url, &dir).await?;
         Some(dir)
     };
@@ -1607,10 +1611,7 @@ async fn redeem_and_maybe_clone(
         if let Some(d) = &out.dest {
             println!("  cloned_to:  {}", d.display());
         } else {
-            println!(
-                "  clone:      git clone gitiverse://{}/{}",
-                out.peer_actor, out.repo_id
-            );
+            println!("  clone:      git clone gitiverse://{}", out.repo_id);
         }
     });
     Ok(())
@@ -2171,9 +2172,20 @@ mod tests {
 
     #[test]
     fn parses_new_sharing_and_handler_subcommands() {
-        let share =
-            Cli::try_parse_from(["gitiverse", "share", "--cap", "write", "--no-offline"]).unwrap();
-        assert!(matches!(share.command, Command::Share(_)));
+        let share = Cli::try_parse_from([
+            "gitiverse",
+            "share",
+            "--cap",
+            "write",
+            "--delegations",
+            "2",
+            "--no-offline",
+        ])
+        .unwrap();
+        match share.command {
+            Command::Share(args) => assert_eq!(args.delegations, 2),
+            _ => panic!("expected share subcommand"),
+        }
 
         let join =
             Cli::try_parse_from(["gitiverse", "join", "gitiverse://invite#abc", "out"]).unwrap();
