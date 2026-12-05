@@ -737,6 +737,8 @@ struct CreateInviteRequest {
     expires_secs: u64,
     #[serde(default = "default_invite_max_uses")]
     max_uses: u32,
+    #[serde(default)]
+    delegations_remaining: Option<u64>,
     #[serde(default = "default_true_bool")]
     offline_mailbox: bool,
     #[serde(default)]
@@ -766,6 +768,7 @@ async fn api_invites_create(
             capability,
             req.expires_secs,
             req.max_uses,
+            req.delegations_remaining,
             req.offline_mailbox,
             req.https_launcher_base.as_deref(),
         )

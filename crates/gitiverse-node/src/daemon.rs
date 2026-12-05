@@ -275,6 +275,16 @@ impl NodeDaemon {
             tasks.push(web_task);
         }
 
+        // Start optional event-driven / periodic background sync loop.
+        if config.event_driven_sync || config.background_sync_interval_secs.is_some() {
+            tasks.push(spawn_background_sync_loop(
+                Arc::clone(&runtime),
+                config.event_driven_sync,
+                config.background_sync_interval_secs,
+                shutdown_rx.clone(),
+            ));
+        }
+
         // Start Unix domain socket IPC server.
         let socket_path = config.resolved_socket_path();
         let ipc_task = bind_and_serve_ipc(
@@ -319,6 +329,69 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
             break;
         }
     }
+}
+
+fn spawn_background_sync_loop(
+    runtime: Arc<NodeRuntime>,
+    event_driven: bool,
+    interval_secs: Option<u64>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval_secs
+            .filter(|s| *s > 0)
+            .map(|s| tokio::time::interval(Duration::from_secs(s)));
+        if let Some(ref mut t) = ticker {
+            t.tick().await;
+        }
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            enum WakeReason {
+                Shutdown,
+                Event,
+                Tick,
+            }
+            let wake = match (event_driven, ticker.as_mut()) {
+                (true, Some(t)) => tokio::select! {
+                    _ = shutdown_rx.changed() => WakeReason::Shutdown,
+                    _ = runtime.sync_notify.notified() => WakeReason::Event,
+                    _ = t.tick() => WakeReason::Tick,
+                },
+                (true, None) => tokio::select! {
+                    _ = shutdown_rx.changed() => WakeReason::Shutdown,
+                    _ = runtime.sync_notify.notified() => WakeReason::Event,
+                },
+                (false, Some(t)) => tokio::select! {
+                    _ = shutdown_rx.changed() => WakeReason::Shutdown,
+                    _ = t.tick() => WakeReason::Tick,
+                },
+                (false, None) => break,
+            };
+            match wake {
+                WakeReason::Shutdown => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                WakeReason::Event => {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    }
+                    runtime.sync_all_known_repos().await;
+                }
+                WakeReason::Tick => {
+                    runtime.sync_all_known_repos().await;
+                }
+            }
+        }
+    })
 }
 
 fn hub_backoff_delay(attempt: u32) -> Duration {
