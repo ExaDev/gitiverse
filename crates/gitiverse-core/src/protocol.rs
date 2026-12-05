@@ -23,6 +23,7 @@ pub const VERB_PACK_PUSH: &str = "pack.push";
 pub const VERB_COB_SYNC: &str = "cob.sync";
 pub const VERB_CHECKS_LIST: &str = "checks.list";
 pub const VERB_CHECKS_ATTEST: &str = "checks.attest";
+pub const VERB_INVITE_REDEEM: &str = "invite.redeem";
 
 /// Protocol encoding, decoding, or capability mapping failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -43,9 +44,8 @@ pub enum ProtocolError {
 #[must_use]
 pub fn required_action_for_verb(verb: &str) -> Option<RepoAction> {
     match verb {
-        VERB_REPO_INFO | VERB_REFS_LIST | VERB_PACK_FETCH | VERB_CHECKS_LIST => {
-            Some(RepoAction::Read)
-        }
+        VERB_REPO_INFO | VERB_REFS_LIST | VERB_PACK_FETCH | VERB_CHECKS_LIST
+        | VERB_INVITE_REDEEM => Some(RepoAction::Read),
         VERB_REFS_UPDATE | VERB_PACK_PUSH | VERB_COB_SYNC => Some(RepoAction::Write),
         VERB_CHECKS_ATTEST => Some(RepoAction::Ci),
         _ => None,
@@ -148,6 +148,10 @@ pub enum GitiverseRequest {
         repo_id: RepoId,
         attestation_cbor: Vec<u8>,
     },
+    InviteRedeem {
+        repo_id: RepoId,
+        invite_code: Vec<u8>,
+    },
 }
 
 impl GitiverseRequest {
@@ -162,6 +166,7 @@ impl GitiverseRequest {
             GitiverseRequest::CobSync { .. } => VERB_COB_SYNC,
             GitiverseRequest::ChecksList { .. } => VERB_CHECKS_LIST,
             GitiverseRequest::ChecksAttest { .. } => VERB_CHECKS_ATTEST,
+            GitiverseRequest::InviteRedeem { .. } => VERB_INVITE_REDEEM,
         }
     }
 
@@ -175,7 +180,8 @@ impl GitiverseRequest {
             | GitiverseRequest::PackPush { repo_id, .. }
             | GitiverseRequest::CobSync { repo_id, .. }
             | GitiverseRequest::ChecksList { repo_id, .. }
-            | GitiverseRequest::ChecksAttest { repo_id, .. } => *repo_id,
+            | GitiverseRequest::ChecksAttest { repo_id, .. }
+            | GitiverseRequest::InviteRedeem { repo_id, .. } => *repo_id,
         }
     }
 
@@ -186,7 +192,8 @@ impl GitiverseRequest {
             GitiverseRequest::RepoInfo { .. }
             | GitiverseRequest::RefsList { .. }
             | GitiverseRequest::PackFetch { .. }
-            | GitiverseRequest::ChecksList { .. } => RepoAction::Read,
+            | GitiverseRequest::ChecksList { .. }
+            | GitiverseRequest::InviteRedeem { .. } => RepoAction::Read,
             GitiverseRequest::CobSync { ops_cbor, .. } if ops_cbor.is_empty() => RepoAction::Read,
             GitiverseRequest::RefsUpdate { .. }
             | GitiverseRequest::PackPush { .. }
@@ -321,6 +328,9 @@ impl Encode<()> for GitiverseRequest {
             } => {
                 builder.push_bytes("attestation-cbor", attestation_cbor);
             }
+            GitiverseRequest::InviteRedeem { invite_code, .. } => {
+                builder.push_bytes("invite-code", invite_code);
+            }
         }
         builder.write(e)
     }
@@ -352,6 +362,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
     let mut ops_cbor: Option<Vec<Vec<u8>>> = None;
     let mut commit_oid: Option<String> = None;
     let mut attestation_cbor: Option<Vec<u8>> = None;
+    let mut invite_code: Option<Vec<u8>> = None;
 
     while let Some(key) = map.next_key(d)? {
         match key {
@@ -370,6 +381,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             "ops-cbor" => strict::set_once(&mut ops_cbor, decode_bytes_array(d)?)?,
             "commit-oid" => strict::set_once(&mut commit_oid, strict::text_value(d)?)?,
             "attestation-cbor" => strict::set_once(&mut attestation_cbor, strict::bytes_value(d)?)?,
+            "invite-code" => strict::set_once(&mut invite_code, strict::bytes_value(d)?)?,
             other => return Err(DecodeError::UnknownKey(other.to_owned())),
         }
     }
@@ -395,6 +407,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::RepoInfo { repo_id })
         }
         VERB_REFS_LIST => {
@@ -409,6 +422,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::RefsList { repo_id, prefix })
         }
         VERB_REFS_UPDATE => {
@@ -422,6 +436,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::RefsUpdate {
                 repo_id,
                 updates: updates.ok_or(DecodeError::MissingField("updates"))?,
@@ -439,6 +454,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::PackFetch {
                 repo_id,
                 wants: wants.ok_or(DecodeError::MissingField("wants"))?,
@@ -455,6 +471,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::PackPush {
                 repo_id,
                 pack_bytes: pack_bytes.ok_or(DecodeError::MissingField("pack-bytes"))?,
@@ -471,6 +488,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("pack-bytes", &pack_bytes)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::CobSync {
                 repo_id,
                 kind: kind.ok_or(DecodeError::MissingField("kind"))?,
@@ -491,6 +509,7 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("have-tips", &have_tips)?;
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("attestation-cbor", &attestation_cbor)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::ChecksList {
                 repo_id,
                 commit_oid: commit_oid.ok_or(DecodeError::MissingField("commit-oid"))?,
@@ -508,10 +527,29 @@ fn decode_request(d: &mut Decoder<'_>) -> Result<GitiverseRequest, DecodeError> 
             ensure_absent("have-tips", &have_tips)?;
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("commit-oid", &commit_oid)?;
+            ensure_absent("invite-code", &invite_code)?;
             Ok(GitiverseRequest::ChecksAttest {
                 repo_id,
                 attestation_cbor: attestation_cbor
                     .ok_or(DecodeError::MissingField("attestation-cbor"))?,
+            })
+        }
+        VERB_INVITE_REDEEM => {
+            ensure_absent("prefix", &prefix)?;
+            ensure_absent("updates", &updates)?;
+            ensure_absent("signed-refs", &signed_refs)?;
+            ensure_absent("wants", &wants)?;
+            ensure_absent("haves", &haves)?;
+            ensure_absent("pack-bytes", &pack_bytes)?;
+            ensure_absent("kind", &kind)?;
+            ensure_absent("object-id", &object_id)?;
+            ensure_absent("have-tips", &have_tips)?;
+            ensure_absent("ops-cbor", &ops_cbor)?;
+            ensure_absent("commit-oid", &commit_oid)?;
+            ensure_absent("attestation-cbor", &attestation_cbor)?;
+            Ok(GitiverseRequest::InviteRedeem {
+                repo_id,
+                invite_code: invite_code.ok_or(DecodeError::MissingField("invite-code"))?,
             })
         }
         _ => Err(DecodeError::UnknownKey(verb)),
@@ -563,6 +601,11 @@ pub enum GitiverseResponse {
         repo_id: RepoId,
         accepted: bool,
     },
+    InviteRedeem {
+        repo_id: RepoId,
+        granted_token_cbor: Vec<u8>,
+        capability: String,
+    },
 }
 
 impl GitiverseResponse {
@@ -577,6 +620,7 @@ impl GitiverseResponse {
             GitiverseResponse::CobSync { .. } => VERB_COB_SYNC,
             GitiverseResponse::ChecksList { .. } => VERB_CHECKS_LIST,
             GitiverseResponse::ChecksAttest { .. } => VERB_CHECKS_ATTEST,
+            GitiverseResponse::InviteRedeem { .. } => VERB_INVITE_REDEEM,
         }
     }
 
@@ -590,7 +634,8 @@ impl GitiverseResponse {
             | GitiverseResponse::PackPush { repo_id, .. }
             | GitiverseResponse::CobSync { repo_id, .. }
             | GitiverseResponse::ChecksList { repo_id, .. }
-            | GitiverseResponse::ChecksAttest { repo_id, .. } => *repo_id,
+            | GitiverseResponse::ChecksAttest { repo_id, .. }
+            | GitiverseResponse::InviteRedeem { repo_id, .. } => *repo_id,
         }
     }
 
@@ -698,6 +743,14 @@ impl Encode<()> for GitiverseResponse {
             GitiverseResponse::ChecksAttest { accepted, .. } => {
                 builder.push("accepted", accepted);
             }
+            GitiverseResponse::InviteRedeem {
+                granted_token_cbor,
+                capability,
+                ..
+            } => {
+                builder.push_bytes("granted-token-cbor", granted_token_cbor);
+                builder.push("capability", &capability.as_str());
+            }
         }
         builder.write(e)
     }
@@ -734,6 +787,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
     let mut commit_oid: Option<String> = None;
     let mut attestations_cbor: Option<Vec<Vec<u8>>> = None;
     let mut accepted: Option<bool> = None;
+    let mut granted_token_cbor: Option<Vec<u8>> = None;
+    let mut capability: Option<String> = None;
 
     while let Some(key) = map.next_key(d)? {
         match key {
@@ -777,6 +832,10 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
                 let b = d.bool().map_err(DecodeError::from_minicbor)?;
                 strict::set_once(&mut accepted, b)?;
             }
+            "granted-token-cbor" => {
+                strict::set_once(&mut granted_token_cbor, strict::bytes_value(d)?)?
+            }
+            "capability" => strict::set_once(&mut capability, strict::text_value(d)?)?,
             other => return Err(DecodeError::UnknownKey(other.to_owned())),
         }
     }
@@ -801,6 +860,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::RepoInfo {
                 repo_id,
                 name: name.ok_or(DecodeError::MissingField("name"))?,
@@ -827,6 +888,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::RefsList {
                 repo_id,
                 refs: refs.ok_or(DecodeError::MissingField("refs"))?,
@@ -850,6 +913,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::RefsUpdate {
                 repo_id,
                 updated: updated.ok_or(DecodeError::MissingField("updated"))?,
@@ -871,6 +936,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::PackFetch {
                 repo_id,
                 pack_bytes: pack_bytes.ok_or(DecodeError::MissingField("pack-bytes"))?,
@@ -894,6 +961,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::PackPush {
                 repo_id,
                 accepted_refs: accepted_refs.ok_or(DecodeError::MissingField("accepted-refs"))?,
@@ -914,6 +983,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::CobSync {
                 repo_id,
                 kind: kind.ok_or(DecodeError::MissingField("kind"))?,
@@ -937,6 +1008,8 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("ops-cbor", &ops_cbor)?;
             ensure_absent("tips", &tips)?;
             ensure_absent("accepted", &accepted)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::ChecksList {
                 repo_id,
                 commit_oid: commit_oid.ok_or(DecodeError::MissingField("commit-oid"))?,
@@ -961,9 +1034,36 @@ fn decode_response(d: &mut Decoder<'_>) -> Result<GitiverseResponse, DecodeError
             ensure_absent("tips", &tips)?;
             ensure_absent("commit-oid", &commit_oid)?;
             ensure_absent("attestations-cbor", &attestations_cbor)?;
+            ensure_absent("granted-token-cbor", &granted_token_cbor)?;
+            ensure_absent("capability", &capability)?;
             Ok(GitiverseResponse::ChecksAttest {
                 repo_id,
                 accepted: accepted.ok_or(DecodeError::MissingField("accepted"))?,
+            })
+        }
+        VERB_INVITE_REDEEM => {
+            ensure_absent("name", &name)?;
+            ensure_absent("description", &description)?;
+            ensure_absent("visibility", &visibility)?;
+            ensure_absent("founder", &founder)?;
+            ensure_absent("merge-policy", &merge_policy)?;
+            ensure_absent("maintainers", &maintainers)?;
+            ensure_absent("refs", &refs)?;
+            ensure_absent("signed-refs", &signed_refs)?;
+            ensure_absent("updated", &updated)?;
+            ensure_absent("pack-bytes", &pack_bytes)?;
+            ensure_absent("accepted-refs", &accepted_refs)?;
+            ensure_absent("kind", &kind)?;
+            ensure_absent("ops-cbor", &ops_cbor)?;
+            ensure_absent("tips", &tips)?;
+            ensure_absent("commit-oid", &commit_oid)?;
+            ensure_absent("attestations-cbor", &attestations_cbor)?;
+            ensure_absent("accepted", &accepted)?;
+            Ok(GitiverseResponse::InviteRedeem {
+                repo_id,
+                granted_token_cbor: granted_token_cbor
+                    .ok_or(DecodeError::MissingField("granted-token-cbor"))?,
+                capability: capability.ok_or(DecodeError::MissingField("capability"))?,
             })
         }
         _ => Err(DecodeError::UnknownKey(verb)),
@@ -1154,6 +1254,10 @@ mod tests {
                 repo_id,
                 attestation_cbor: vec![0xa1, 0x61, b'x', 0x01],
             },
+            GitiverseRequest::InviteRedeem {
+                repo_id,
+                invite_code: vec![0x42; 16],
+            },
         ];
 
         for req in requests {
@@ -1209,6 +1313,11 @@ mod tests {
             GitiverseResponse::ChecksAttest {
                 repo_id,
                 accepted: true,
+            },
+            GitiverseResponse::InviteRedeem {
+                repo_id,
+                granted_token_cbor: vec![0x84, 0x40],
+                capability: CAP_READ.to_owned(),
             },
         ];
 
