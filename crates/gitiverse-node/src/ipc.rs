@@ -631,12 +631,10 @@ pub async fn execute_ipc_request(
             peer,
         } => {
             if sync_if_missing {
-                let has_connected = !runtime.direct_sessions.read().await.is_empty()
-                    || !runtime.hub_sessions.read().await.is_empty();
-                if peer.is_some()
-                    || has_connected
-                    || runtime.repos.effective_state(&repo_id).await.is_err()
-                {
+                let missing_locally = runtime.repos.effective_state(&repo_id).await.is_err();
+                let has_direct = !runtime.direct_sessions.read().await.is_empty();
+                let has_targets = !runtime.collect_repo_peer_targets(&repo_id).await.is_empty();
+                if peer.is_some() || missing_locally || has_direct || has_targets {
                     let _ = runtime.sync_repo(repo_id, peer, None).await;
                 }
             }

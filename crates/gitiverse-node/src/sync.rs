@@ -77,7 +77,8 @@ use crate::repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 use crate::tailscale::is_tailscale_address;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const DEFAULT_BULK_WINDOW: u64 = 512 * 1024;
@@ -632,7 +633,10 @@ impl NodeRuntime {
             if state.visibility == RepoVisibility::Private
                 && !self.hub_sessions.read().await.is_empty()
             {
-                let _ = self.publish_private_update_to_mailboxes(&repo_id).await;
+                let rt = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = rt.publish_private_update_to_mailboxes(&repo_id).await;
+                });
             }
             return ManageOutcome::Ok(
                 GitiverseResponse::InviteRedeem {
@@ -2095,14 +2099,25 @@ impl NodeRuntime {
         repo_id: RepoId,
         token: Option<CoseSign1>,
     ) -> Result<GitiverseResponse, NodeError> {
+        let timeout = match route {
+            PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
+            PeerRoute::Relayed { .. } => RELAY_REQUEST_TIMEOUT,
+        };
+        self.fetch_remote_repo_info_with_timeout(route, repo_id, token, timeout)
+            .await
+    }
+
+    async fn fetch_remote_repo_info_with_timeout(
+        &self,
+        route: &PeerRoute,
+        repo_id: RepoId,
+        token: Option<CoseSign1>,
+        timeout: Duration,
+    ) -> Result<GitiverseResponse, NodeError> {
         let token = self
             .find_token_for(&repo_id, RepoAction::Read, token)
             .await?;
         let req = GitiverseRequest::RepoInfo { repo_id };
-        let timeout = match route {
-            PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
-            PeerRoute::Relayed { .. } => RELAY_PROBE_TIMEOUT,
-        };
         let outcome = self
             .send_manage_with_timeout(
                 route,
@@ -2129,7 +2144,7 @@ impl NodeRuntime {
         let req = GitiverseRequest::RefsList { repo_id, prefix };
         let timeout = match route {
             PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
-            PeerRoute::Relayed { .. } => RELAY_PROBE_TIMEOUT,
+            PeerRoute::Relayed { .. } => RELAY_REQUEST_TIMEOUT,
         };
         let outcome = self
             .send_manage_with_timeout(
@@ -3012,6 +3027,16 @@ impl NodeRuntime {
                 && !self.hub_sessions.read().await.is_empty()
             {
                 let mut extra_peers = Vec::new();
+                if let Ok(known_peers) = self.peers.list().await {
+                    for p in known_peers {
+                        if p.actor_id != own_actor
+                            && !pulled_mailboxes.contains(&p.actor_id)
+                            && !extra_peers.contains(&p.actor_id)
+                        {
+                            extra_peers.push(p.actor_id);
+                        }
+                    }
+                }
                 {
                     let hubs = self.hub_sessions.read().await;
                     for hub in hubs.iter() {
@@ -3026,19 +3051,51 @@ impl NodeRuntime {
                         }
                     }
                 }
-                if let Ok(known_peers) = self.peers.list().await {
-                    for p in known_peers {
-                        if p.actor_id != own_actor
-                            && !pulled_mailboxes.contains(&p.actor_id)
-                            && !extra_peers.contains(&p.actor_id)
-                        {
-                            extra_peers.push(p.actor_id);
+                let extra_batch: Vec<ActorId> = extra_peers.into_iter().take(32).collect();
+                if !extra_batch.is_empty() {
+                    let hubs = self.hub_sessions.read().await.clone();
+                    for hub in hubs {
+                        let mut sent = false;
+                        for candidate in &extra_batch {
+                            let target_dev = *candidate.as_device_id();
+                            let current_head =
+                                head_seq_for(&*self.storage, &target_dev).await.unwrap_or(0);
+                            {
+                                let mut map = hub
+                                    .mailbox_confirm
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                map.insert(target_dev, current_head);
+                            }
+                            if hub
+                                .session
+                                .send_data_frame(DataFrame::Request(DataRequestFrame {
+                                    peer: target_dev,
+                                    from_seq: current_head,
+                                }))
+                                .await
+                                .is_ok()
+                            {
+                                sent = true;
+                            }
+                        }
+                        if sent {
+                            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                            loop {
+                                let remaining =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let notified = hub.mailbox_notify.notified();
+                                if tokio::time::timeout(remaining, notified).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
-                for candidate in extra_peers {
-                    if pulled_mailboxes.insert(candidate) {
-                        let _ = self.pull_mailbox_from_hubs(&candidate).await;
+                    for candidate in extra_batch {
+                        pulled_mailboxes.insert(candidate);
                     }
                 }
                 for discovered in self.collect_repo_peer_targets(&repo_id).await {
@@ -3068,7 +3125,7 @@ impl NodeRuntime {
                 }
             }
         }
-        {
+        if local_state.is_none() {
             let hubs = self.hub_sessions.read().await;
             for hub in hubs.iter() {
                 for entry in hub.session.directory().await {
@@ -3088,6 +3145,19 @@ impl NodeRuntime {
 
         let mut synced = None;
         for (peer, route) in routes {
+            if matches!(route, PeerRoute::Relayed { .. })
+                && self
+                    .fetch_remote_repo_info_with_timeout(
+                        &route,
+                        repo_id,
+                        explicit_token.clone(),
+                        RELAY_PROBE_TIMEOUT,
+                    )
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
             if let Ok(st) = self
                 .sync_from_route(&route, repo_id, explicit_token.clone())
                 .await
@@ -3728,6 +3798,7 @@ impl NodeRuntime {
             }
         }
 
+        let mut live_err: Option<NodeError> = None;
         if let Some(route) = self.resolve_route(&payload.peer_actor).await {
             let req = GitiverseRequest::InviteRedeem {
                 repo_id: payload.repo_id,
@@ -3803,15 +3874,23 @@ impl NodeRuntime {
                             other.verb()
                         )));
                     }
-                    Err(NodeError::Core(_) | NodeError::Sync(_)) => {
+                    Err(err @ (NodeError::Core(_) | NodeError::Sync(_))) => {
                         // Fall through to encrypted HubMailbox if sender went offline mid-request.
+                        live_err = Some(err);
                     }
                     Err(err) => return Err(err),
                 },
-                Err(_) => {
+                Err(err) => {
                     // Transport unreachable/timed out; fall through to encrypted HubMailbox.
+                    live_err = Some(err);
                 }
             }
+        }
+
+        if self.hub_sessions.read().await.is_empty()
+            && let Some(err) = live_err
+        {
+            return Err(err);
         }
 
         self.pull_encrypted_invite_from_mailboxes(payload).await
