@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Gitiverse</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-alt: #f0f3f6;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-hover: #0550ae;
+      --accent-text: #ffffff;
+      --focus: #0969da;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #21262d;
+        --border: #30363d;
+        --text: #f0f6fc;
+        --muted: #9198a1;
+        --accent: #1f6feb;
+        --accent-hover: #1158c7;
+        --accent-text: #ffffff;
+        --focus: #58a6ff;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      min-height: 100%;
+    }
+
+    main {
+      width: 100%;
+      max-width: 42rem;
+      margin: 0 auto;
+      padding: 2rem 1rem 3rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.5rem;
+      max-width: 100%;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--muted);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.2rem 0.65rem;
+      margin-bottom: 0.75rem;
+    }
+
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: 1.5rem;
+      line-height: 1.25;
+    }
+
+    p {
+      margin: 0 0 1rem;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin: 1.25rem 0 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0.625rem 1.125rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      font-size: 0.95rem;
+      font-weight: 600;
+      text-decoration: none;
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .btn.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn.secondary:hover {
+      border-color: var(--text);
+    }
+
+    a:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    pre {
+      margin: 1.25rem 0 0;
+      padding: 0.75rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-width: 100%;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .card, .btn, pre {
+        border: 1px solid CanvasText;
+      }
+      .btn.primary {
+        background: Highlight;
+        color: HighlightText;
+        border: 2px solid Highlight;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <div class="badge">Decentralised Git Forge</div>
+      <h1>Gitiverse</h1>
+      <p>Peer-to-peer Git repositories, issues, patches, and signed CI checks built on <code>wire-mesh</code>.</p>
+      <p>Magic-link invites use client-side URL fragments on the launcher page so invite secrets stay inside your browser and local CLI.</p>
+      <div class="actions">
+        <a class="btn primary" href="./open/">Open a Magic Link</a>
+        <a class="btn secondary" href="https://github.com/ExaDev/gitiverse">View on GitHub</a>
+      </div>
+      <pre tabindex="0">brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
+brew install exadev/gitiverse/gitiverse
+gitiverse install-handler</pre>
+    </div>
+  </main>
+</body>
+</html>

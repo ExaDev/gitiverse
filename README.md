@@ -38,7 +38,7 @@ brew install --HEAD exadev/gitiverse/gitiverse
 To run `gitiverse daemon start` as a managed background service:
 
 ```sh
-brew services start gitiverse
+brew services start exadev/gitiverse/gitiverse
 ```
 
 ### crates.io and Prebuilt Archives
@@ -63,22 +63,24 @@ Start the node daemon with zero prior setup (`gitiverse daemon start` runs in th
 gitiverse daemon start
 ```
 
-Open a second terminal for CLI commands (or run `gitiverse daemon start` via `brew services start gitiverse`), and use `gitiverse daemon status` or `gitiverse daemon stop` to inspect or stop the running daemon.
+Open a second terminal for CLI commands (or run `gitiverse daemon start` via `brew services start exadev/gitiverse/gitiverse`), and use `gitiverse daemon status` or `gitiverse daemon stop` to inspect or stop the running daemon.
 
-To write a non-default configuration before running `gitiverse daemon start`, initialise explicitly with `gitiverse init` (supports `--listen`, `--no-web`, `--no-hub`, `--no-tailscale`, `--no-lan`, and `--hub <addr>`):
+To write a non-default configuration before running `gitiverse daemon start`, initialise explicitly with `gitiverse init` (supports `--listen`, `--web-listen`, `--no-web`, `--no-hub`, `--no-tailscale`, `--no-lan`, and `--hub <addr>`). LAN discovery binds UDP `0.0.0.0:47777` by default, so when running multiple daemons on the same machine pass `--no-lan` alongside distinct `--listen` and `--web-listen` (or `--no-web`) options; add `--no-hub` for fast local-only testing without connecting to `wss://mesh.exadev.io/`:
 
 ```sh
-gitiverse init --no-hub --no-tailscale --no-web --listen 127.0.0.1:9418
+gitiverse init --no-hub --no-tailscale --no-web --no-lan --listen 127.0.0.1:9418
 gitiverse init --hub wss://hub.example.com/
 gitiverse daemon start
 ```
 
 ### Share a Private Repository in One Command
 
-With a daemon running, run `gitiverse share` inside any committed Git working tree to create a private repository, push all branches and tags, mint a single-use magic link, and publish an encrypted offline bundle to connected `HubMailbox` relays (disable offline mailbox fallback with `--no-offline`):
+With a daemon running, run `gitiverse share` inside any committed Git working tree to create a private repository, push all branches and tags, mint a single-use magic link, and publish an encrypted offline bundle to connected `HubMailbox` relays (disable offline mailbox fallback with `--no-offline`). Running `gitiverse share` without `--repo` creates a new repository each time; pass `--repo <repo-id>` to mint additional invite links for an already-shared repository:
 
 ```sh
 gitiverse share
+# Or mint another invite link for an existing shared repository:
+gitiverse share --repo <repo-id>
 ```
 
 `gitiverse share` prints three link forms carrying the same 128-bit single-use secret solely in the URL `#fragment`:
@@ -87,12 +89,12 @@ gitiverse share
 - **Native URI**: `gitiverse://invite#<payload>`
 - **Local Web UI link**: `http://127.0.0.1:9420/#invite=<payload>`
 
-Your peer can accept the invite and configure a peer-agnostic `gitiverse://<repo-id>` remote in `[DEST]` using any of those link forms (supporting multi-peer failover and encrypted private `HubMailbox` store-and-forward sync when an inviter later goes offline):
+Your peer can accept the invite and clone into an optional `[DEST]` directory (defaulting to the repository name) with a peer-agnostic `gitiverse://<repo-id>` remote using any of those link forms (supporting multi-peer failover and encrypted private `HubMailbox` store-and-forward sync when an inviter later goes offline):
 
 ```sh
-gitiverse join 'gitiverse://invite#<payload>'
+gitiverse join 'gitiverse://invite#<payload>' [DEST]
 # Or pass any invite link, gitiverse://<repo-id>, or bare RepoId directly to clone:
-gitiverse clone 'gitiverse://invite#<payload>'
+gitiverse clone 'gitiverse://invite#<payload>' [DEST]
 ```
 
 To allow non-maintainer collaborators to onboard further collaborators (`--cap write` / `read` / `maintain`) without requiring the original inviter to remain online, pass `--delegations <N>` (`1` for live re-sharing, `2` to include offline encrypted `HubMailbox` invites):
@@ -122,7 +124,8 @@ For direct control over repository creation, visibility (`--visibility public|pr
 
 ```sh
 gitiverse repo create my-repo --visibility private --description "Peer-to-peer repository"
-# Copy the printed gitiverse:<repo-id> into git remote add below
+# Copy the 64-character hex <repo-id> after gitiverse: into git remote add below
+# (`gitiverse://gitiverse:<repo-id>` is also accepted)
 mkdir my-repo && cd my-repo
 git init -b main
 echo "# my-repo" > README.md
@@ -168,13 +171,11 @@ Compiled binaries are written to `target/debug/gitiverse` and `target/debug/git-
 - Run `gitiverse --help` or `gitiverse <command> --help` for usage, flags, and examples.
 - File bug reports or feature requests in [GitHub Issues](https://github.com/ExaDev/gitiverse/issues).
 
-## Releases, Formula Rendering, and crates.io Publishing
+## Releases, Formula Rendering, GitHub Pages, and crates.io Publishing
 
-Tagged pushes matching `v*` trigger [ci.yml](.github/workflows/ci.yml) to build archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, publish the GitHub Release, and run `scripts/render-formula.sh` to update [Formula/gitiverse.rb](Formula/gitiverse.rb) on `main`.
+Releasable Conventional Commits landing on `main` trigger [ci.yml](.github/workflows/ci.yml) automatically: `convco` computes the next Cargo-aligned SemVer bump ([.convco](.convco)), `scripts/set-release-version.sh` updates workspace crate versions and `Cargo.lock`, `build-release` builds archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, and `release` updates [Formula/gitiverse.rb](Formula/gitiverse.rb), commits `chore(release): prepare release v<version>`, pushes the `v<version>` tag, and publishes the GitHub Release. Manual `workflow_dispatch` runs also accept an explicit `bump` override (`auto`, `patch`, `minor`, `major`).
 
-The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all six publishable workspace crates. On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC is not configured yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse`).
-
-**One-time registration prerequisite:** crates.io trusted publishing configures an existing crate rather than creating new crates, so a brand-new crate's initial release must be published once with a crates.io API token and registered with `ExaDev/gitiverse` (`.github/workflows/ci.yml`) as its trusted publisher before OIDC tag publishing takes over.
+The `commits` job validates PR commits with `convco check`, while `crates` verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all six publishable workspace crates. After a release publishes to GitHub, `publish-crates` verifies `https://index.crates.io` readiness, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse`). Static pages under `docs/` deploy to GitHub Pages via [pages.yml](.github/workflows/pages.yml).
 
 ## Licence
 
