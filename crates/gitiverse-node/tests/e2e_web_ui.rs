@@ -682,6 +682,98 @@ async fn e2e_embedded_web_ui_api_and_csrf_protection() {
     .await;
     assert_eq!(sync_res.status, 200);
 
+    // Magic-link invite API: create, inspect, CSRF guard on redeem, redeem from node B Web UI, list, and revoke.
+    let handle_b_web = NodeDaemon::start(node_config(
+        &tmp.path().join("node-b-web"),
+        Some("127.0.0.1:0"),
+    ))
+    .await
+    .unwrap();
+    let web_addr_b = handle_b_web.web_listen_addr.clone().unwrap();
+    let _ = api_post_json(
+        &web_addr_b,
+        "/api/peers/connect",
+        json!({
+            "address": handle_a.listen_addr,
+            "expected_peer": handle_a.actor_id.to_string()
+        }),
+    )
+    .await;
+
+    let inv_create = api_post_json(
+        &web_addr,
+        "/api/invites",
+        json!({
+            "repo_id": repo_id_str,
+            "capability": "read",
+            "expires_secs": 3600,
+            "max_uses": 1,
+            "offline_mailbox": false
+        }),
+    )
+    .await;
+    assert_eq!(inv_create.status, 201);
+    let inv_json = inv_create.json();
+    let inv_id_hex = inv_json["record"]["invite_id_hex"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inv_uri = inv_json["uri"].as_str().unwrap().to_owned();
+
+    let inspect_res = api_post_json(
+        &web_addr_b,
+        "/api/invites/inspect",
+        json!({ "link": inv_uri }),
+    )
+    .await;
+    assert_eq!(inspect_res.status, 200);
+    let inspect_json = inspect_res.json();
+    assert_eq!(inspect_json["repo_id"], repo_id_str);
+    assert_eq!(inspect_json["invite_id_hex"], inv_id_hex);
+    assert!(inspect_json.get("invite_code").is_none());
+
+    // CSRF protection must block /api/invites/redeem without X-Gitiverse-Request: 1.
+    let csrf_block = send_http(
+        &web_addr_b,
+        "POST",
+        "/api/invites/redeem",
+        &[("Content-Type", "application/json")],
+        Some(
+            serde_json::to_vec(&json!({ "link": inv_uri }))
+                .unwrap()
+                .as_slice(),
+        ),
+    )
+    .await;
+    assert_eq!(csrf_block.status, 403);
+
+    let redeem_res = api_post_json(
+        &web_addr_b,
+        "/api/invites/redeem",
+        json!({ "link": inv_uri }),
+    )
+    .await;
+    assert_eq!(redeem_res.status, 200);
+    let redeem_json = redeem_res.json();
+    assert_eq!(redeem_json["repo"]["repo_id"], repo_id_str);
+    assert_eq!(redeem_json["redeemed_via"], "live");
+
+    let inv_list = send_http(&web_addr, "GET", "/api/invites", &[], None).await;
+    assert_eq!(inv_list.status, 200);
+    let inv_arr = inv_list.json()["invites"].as_array().unwrap().clone();
+    assert_eq!(inv_arr.len(), 1);
+    assert_eq!(inv_arr[0]["uses"], 1);
+
+    let inv_revoke = api_post_json(
+        &web_addr,
+        "/api/invites/revoke",
+        json!({ "invite_id_hex": inv_id_hex }),
+    )
+    .await;
+    assert_eq!(inv_revoke.status, 200);
+    assert_eq!(inv_revoke.json()["revoked"], true);
+    handle_b_web.shutdown().await;
+
     // Also verify default MergePolicy repository creation works cleanly.
     let default_repo =
         api_post_json(&web_addr, "/api/repos", json!({ "name": "default-policy" })).await;

@@ -30,6 +30,7 @@
     --diff-del-fg: #82071e;
     --diff-hunk-bg: #ddf4ff;
     --diff-hunk-fg: #0550ae;
+    --solid-fg: #ffffff;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   }
@@ -59,6 +60,7 @@
     --diff-del-fg: #ffdcd7;
     --diff-hunk-bg: rgba(56, 139, 253, 0.16);
     --diff-hunk-fg: #79c0ff;
+    --solid-fg: #0d1117;
   }
 
   * { box-sizing: border-box; }
@@ -103,7 +105,7 @@
     height: 26px;
     border-radius: 6px;
     background: var(--accent);
-    color: #fff;
+    color: var(--solid-fg);
     font-family: var(--mono);
     font-size: 13px;
     font-weight: 700;
@@ -225,7 +227,7 @@
 
   .grid-2 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
     gap: 16px;
   }
 
@@ -267,7 +269,7 @@
 
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .row-between { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-  .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
 
   button.btn {
     display: inline-flex;
@@ -287,13 +289,13 @@
   button.btn.primary {
     background: var(--success);
     border-color: transparent;
-    color: #fff;
+    color: var(--solid-fg);
   }
   button.btn.primary:hover { filter: brightness(0.95); }
   button.btn.accent {
     background: var(--accent);
     border-color: transparent;
-    color: #fff;
+    color: var(--solid-fg);
   }
   button.btn.danger {
     color: var(--danger);
@@ -423,6 +425,39 @@
     text-align: center;
     color: var(--text-muted);
   }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 100;
+  }
+  .modal-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    max-width: 620px;
+    width: 100%;
+    overflow: hidden;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  }
+
+  @media (max-width: 480px) {
+    main.container { padding: 12px; }
+    .kv-list { grid-template-columns: 1fr; }
+  }
+
+  @media (forced-colors: active) {
+    .brand-mark, button.btn, button.btn.primary, button.btn.accent {
+      border: 1px solid ButtonText;
+      background: Canvas;
+      color: CanvasText;
+    }
+  }
 </style>
 </head>
 <body>
@@ -462,6 +497,7 @@
     status: null,
     peersData: null,
     tokens: [],
+    invites: [],
     repos: [],
     selectedRepo: null,
     repoTab: "code",
@@ -481,7 +517,11 @@
     selectedPrId: null,
     prDetail: null,
     checks: [],
-    checksCommitFilter: ""
+    checksCommitFilter: "",
+    pendingInvite: null,
+    showShareBox: false,
+    shareInviteResult: null,
+    clonedRepoBanner: null
   };
 
   function initTheme() {
@@ -601,12 +641,69 @@
   }
 
   async function loadTokensViewData() {
-    const [tokData, repoData] = await Promise.all([
+    const [tokData, invData, repoData] = await Promise.all([
       apiFetch("/api/tokens"),
+      apiFetch("/api/invites"),
       apiFetch("/api/repos")
     ]);
     state.tokens = tokData.tokens || [];
+    state.invites = invData.invites || [];
     state.repos = repoData.repos || [];
+  }
+
+  async function inspectInviteLink(link) {
+    state.pendingInvite = {
+      link,
+      loading: true,
+      redeeming: false,
+      error: null,
+      preview: null
+    };
+    render();
+    try {
+      const preview = await apiFetch("/api/invites/inspect", {
+        method: "POST",
+        body: JSON.stringify({ link })
+      });
+      state.pendingInvite = {
+        link,
+        loading: false,
+        redeeming: false,
+        error: null,
+        preview
+      };
+    } catch (err) {
+      state.pendingInvite = {
+        link,
+        loading: false,
+        redeeming: false,
+        error: err.message,
+        preview: null
+      };
+    }
+    render();
+  }
+
+  async function handleHashRoute() {
+    const rawHash = window.location.hash || "";
+    if (!rawHash) return;
+    if (rawHash.startsWith("#invite=")) {
+      const frag = rawHash.slice("#invite=".length);
+      try {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_) {}
+      if (frag) {
+        await inspectInviteLink(frag);
+      }
+    } else if (rawHash.startsWith("#repo=")) {
+      const repoId = decodeURIComponent(rawHash.slice("#repo=".length));
+      try {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_) {}
+      if (repoId) {
+        await openRepo(repoId);
+      }
+    }
   }
 
   async function openRepo(repoId) {
@@ -883,6 +980,31 @@
           </tbody>
         </table>
       </div>
+
+      <div class="card">
+        <div class="card-header">Issued Magic-Link Invites (${state.invites.length})</div>
+        <table>
+          <thead><tr><th>Invite ID</th><th>Repository</th><th>Capability</th><th>Uses</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${state.invites.map((inv) => {
+              const nowMs = Date.now();
+              let badge = '<span class="pill open">active</span>';
+              if (inv.revoked) badge = '<span class="pill fail">revoked</span>';
+              else if (inv.uses >= inv.max_uses) badge = '<span class="pill">used</span>';
+              else if (nowMs >= inv.expires_ms) badge = '<span class="pill warn">expired</span>';
+              return "<tr>" +
+                '<td class="mono small">' + esc(shortId(inv.invite_id_hex)) + "</td>" +
+                '<td class="mono small">' + esc(shortId(inv.repo_id)) + "</td>" +
+                "<td><code>" + esc(inv.capability) + "</code></td>" +
+                '<td class="mono small">' + esc(inv.uses) + "/" + esc(inv.max_uses) + "</td>" +
+                '<td class="small">' + esc(fmtTime(inv.expires_ms, false)) + "</td>" +
+                "<td>" + badge + "</td>" +
+                '<td>' + (!inv.revoked ? '<button class="btn sm danger revoke-invite-btn" data-invite-id="' + esc(inv.invite_id_hex) + '">Revoke</button>' : '<span class="muted small">-</span>') + "</td>" +
+                "</tr>";
+            }).join("") || '<tr><td colspan="7" class="empty">No magic-link invites issued yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
     `;
   }
 
@@ -911,35 +1033,49 @@
     }).join("");
 
     return `
-      <div class="card">
-        <div class="card-header">Create Repository</div>
-        <div class="card-body">
-          <form id="create-repo-form">
-            <div class="form-row">
-              <label class="field">Name
-                <input type="text" name="name" placeholder="my-repo" required>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">Create Repository</div>
+          <div class="card-body">
+            <form id="create-repo-form">
+              <div class="form-row">
+                <label class="field">Name
+                  <input type="text" name="name" placeholder="my-repo" required>
+                </label>
+                <label class="field">Visibility
+                  <select name="visibility">
+                    <option value="public">public</option>
+                    <option value="private">private</option>
+                  </select>
+                </label>
+                <label class="field">Merge Quorum
+                  <input type="number" name="quorum" value="1" min="0" required>
+                </label>
+                <label class="field">Required Checks (comma-separated)
+                  <input type="text" name="required_checks" placeholder="ci, clippy">
+                </label>
+              </div>
+              <label class="field">Description
+                <input type="text" name="description" placeholder="Decentralised peer-to-peer repository">
               </label>
-              <label class="field">Visibility
-                <select name="visibility">
-                  <option value="public">public</option>
-                  <option value="private">private</option>
-                </select>
+              <label class="field">Additional Maintainer ActorIds (comma-separated, optional)
+                <input type="text" name="maintainers" placeholder="">
               </label>
-              <label class="field">Merge Quorum
-                <input type="number" name="quorum" value="1" min="0" required>
+              <button class="btn primary" type="submit">Create Repository</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">Join Repository via Magic Link</div>
+          <div class="card-body">
+            <form id="redeem-link-form">
+              <label class="field">Magic link (gitiverse://invite#..., https://..., http://127.0.0.1:9420/#invite=...)
+                <textarea name="link" placeholder="gitiverse://invite#..." required></textarea>
               </label>
-              <label class="field">Required Checks (comma-separated)
-                <input type="text" name="required_checks" placeholder="ci, clippy">
-              </label>
-            </div>
-            <label class="field">Description
-              <input type="text" name="description" placeholder="Decentralised peer-to-peer repository">
-            </label>
-            <label class="field">Additional Maintainer ActorIds (comma-separated, optional)
-              <input type="text" name="maintainers" placeholder="">
-            </label>
-            <button class="btn primary" type="submit">Create Repository</button>
-          </form>
+              <button class="btn accent" type="submit">Inspect &amp; Join</button>
+            </form>
+          </div>
         </div>
       </div>
 
@@ -1439,10 +1575,71 @@
             </div>
           </div>
           <div class="row">
+            <button class="btn sm accent" id="toggle-share-btn">Share Magic Link</button>
             <button class="btn sm sync-repo-btn" data-repo-id="${esc(r.repo_id)}">Sync Repo</button>
           </div>
         </div>
       </div>
+
+      ${state.clonedRepoBanner === r.repo_id ? `
+        <div class="card">
+          <div class="card-body row-between">
+            <div>
+              <div class="small muted">Clone locally via Git:</div>
+              <code class="mono">git clone ${esc("gitiverse://" + r.repo_id)}</code>
+            </div>
+            <div class="row">
+              <button class="btn sm copy-btn" data-copy="${esc("git clone gitiverse://" + r.repo_id)}">Copy Command</button>
+              <button class="btn sm" id="dismiss-clone-banner">Dismiss</button>
+            </div>
+          </div>
+        </div>
+      ` : ""}
+
+      ${state.showShareBox ? `
+        <div class="card">
+          <div class="card-header">Create Magic-Link Invite</div>
+          <div class="card-body">
+            <form id="create-invite-form">
+              <div class="form-row">
+                <label class="field">Capability
+                  <select name="capability">
+                    <option value="read">read</option>
+                    <option value="write">write</option>
+                    <option value="maintain">maintain</option>
+                  </select>
+                </label>
+                <label class="field">Expires (seconds)
+                  <input type="number" name="expires_secs" value="86400" min="1" required>
+                </label>
+                <label class="field">Max uses
+                  <input type="number" name="max_uses" value="1" min="1" required>
+                </label>
+              </div>
+              <div class="row-between" style="margin-top:4px;">
+                <label class="row small muted" style="cursor:pointer;">
+                  <input type="checkbox" name="offline_mailbox" checked> Seal encrypted bundle for offline delivery via connected hubs
+                </label>
+                <button class="btn primary" type="submit">Generate Magic Link</button>
+              </div>
+            </form>
+            ${state.shareInviteResult ? `
+              <div style="margin-top:12px;border-top:1px solid var(--border-muted);padding-top:12px;">
+                <div class="kv-list">
+                  <div class="kv-key">Invite ID</div>
+                  <div class="kv-val mono">${esc(state.shareInviteResult.record.invite_id_hex)}</div>
+                  <div class="kv-key">HTTPS Launcher Link</div>
+                  <div class="kv-val mono small">${esc(state.shareInviteResult.https_launcher_url)} <button class="btn sm copy-btn" data-copy="${esc(state.shareInviteResult.https_launcher_url)}">Copy</button></div>
+                  <div class="kv-key">Native Scheme URI</div>
+                  <div class="kv-val mono small">${esc(state.shareInviteResult.uri)} <button class="btn sm copy-btn" data-copy="${esc(state.shareInviteResult.uri)}">Copy</button></div>
+                  <div class="kv-key">Local Web UI URL</div>
+                  <div class="kv-val mono small">${esc(state.shareInviteResult.local_web_url)} <button class="btn sm copy-btn" data-copy="${esc(state.shareInviteResult.local_web_url)}">Copy</button></div>
+                </div>
+              </div>
+            ` : ""}
+          </div>
+        </div>
+      ` : ""}
 
       <div class="subtabs">
         <button class="subtab ${state.repoTab === "code" ? "active" : ""}" data-tab="code">Code</button>
@@ -1455,15 +1652,70 @@
     `;
   }
 
-  function render() {
-    const app = document.getElementById("app");
-    if (state.view === "status") app.innerHTML = renderStatusView();
-    else if (state.view === "tokens") app.innerHTML = renderTokensView();
-    else if (state.view === "repos") app.innerHTML = renderReposView();
-    else if (state.view === "repo") app.innerHTML = renderRepoBrowser();
+  function renderInviteModal() {
+    const pending = state.pendingInvite;
+    if (!pending) return "";
+    let bodyHtml = "";
+    if (pending.loading) {
+      bodyHtml = '<div class="muted">Inspecting magic-link payload...</div>';
+    } else if (pending.error) {
+      bodyHtml = '<div class="toast show error" style="margin-bottom:12px;"><span>' + esc(pending.error) + '</span></div>' +
+        '<div class="row"><button class="btn sm cancel-invite-btn">Close</button></div>';
+    } else if (pending.preview) {
+      const p = pending.preview;
+      bodyHtml = `
+        <div class="kv-list" style="margin-bottom:14px;">
+          <div class="kv-key">Repository</div>
+          <div class="kv-val"><strong>${esc(p.repo_name || "(unnamed)")}</strong></div>
+          <div class="kv-key">Repo ID</div>
+          <div class="kv-val mono small">${esc(p.repo_id)}</div>
+          <div class="kv-key">Sender ActorId</div>
+          <div class="kv-val mono small">${esc(p.peer_actor)}</div>
+          <div class="kv-key">Granted Access</div>
+          <div class="kv-val"><code>${esc(p.capability || "read")}</code></div>
+          <div class="kv-key">Invite ID</div>
+          <div class="kv-val mono small">${esc(p.invite_id_hex)}</div>
+          ${p.direct_addr ? '<div class="kv-key">Direct Hint</div><div class="kv-val mono small">' + esc(p.direct_addr) + "</div>" : ""}
+          ${p.hub_url ? '<div class="kv-key">Relay Hub</div><div class="kv-val mono small">' + esc(p.hub_url) + "</div>" : ""}
+        </div>
+        <div class="row-between">
+          <button class="btn sm cancel-invite-btn" ${pending.redeeming ? "disabled" : ""}>Cancel</button>
+          <button class="btn primary" id="confirm-invite-modal" ${pending.redeeming ? "disabled" : ""}>${pending.redeeming ? "Syncing..." : "Accept &amp; Sync"}</button>
+        </div>
+      `;
+    }
+    return `
+      <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Accept Magic-Link Invitation">
+        <div class="modal-card">
+          <div class="card-header">
+            <span>Accept Magic-Link Invitation</span>
+            <button class="btn sm cancel-invite-btn" aria-label="Close modal">Close</button>
+          </div>
+          <div class="card-body">${bodyHtml}</div>
+        </div>
+      </div>
+    `;
   }
 
+  function render() {
+    const app = document.getElementById("app");
+    let viewHtml = "";
+    if (state.view === "status") viewHtml = renderStatusView();
+    else if (state.view === "tokens") viewHtml = renderTokensView();
+    else if (state.view === "repos") viewHtml = renderReposView();
+    else if (state.view === "repo") viewHtml = renderRepoBrowser();
+    app.innerHTML = viewHtml + renderInviteModal();
+  }
+
+  const isStaticPreview = window.location.protocol === "file:" || window.location.pathname.endsWith("/web_assets/index.html");
+
   async function refreshCurrentView() {
+    if (isStaticPreview) {
+      const pill = document.getElementById("node-actor-pill");
+      if (pill) pill.textContent = "node: preview";
+      render();
+      return;
+    }
     try {
       await loadCoreStatus();
       if (state.view === "status") await loadStatusViewData();
@@ -1533,8 +1785,66 @@
       return;
     }
 
+    const revokeInviteBtn = ev.target.closest(".revoke-invite-btn");
+    if (revokeInviteBtn) {
+      try {
+        const iid = revokeInviteBtn.getAttribute("data-invite-id");
+        await apiFetch("/api/invites/revoke", { method: "POST", body: JSON.stringify({ invite_id_hex: iid }) });
+        showToast("Invite revoked.", "success");
+        await refreshCurrentView();
+      } catch (err) { showToast(err.message, "error"); }
+      return;
+    }
+
+    if (ev.target.id === "toggle-share-btn") {
+      state.showShareBox = !state.showShareBox;
+      state.shareInviteResult = null;
+      render();
+      return;
+    }
+
+    if (ev.target.id === "dismiss-clone-banner") {
+      state.clonedRepoBanner = null;
+      render();
+      return;
+    }
+
+    if (ev.target.closest(".cancel-invite-btn")) {
+      state.pendingInvite = null;
+      render();
+      return;
+    }
+
+    if (ev.target.id === "confirm-invite-modal" && state.pendingInvite) {
+      const link = state.pendingInvite.link;
+      state.pendingInvite.redeeming = true;
+      state.pendingInvite.error = null;
+      render();
+      try {
+        const res = await apiFetch("/api/invites/redeem", {
+          method: "POST",
+          body: JSON.stringify({ link })
+        });
+        state.pendingInvite = null;
+        state.clonedRepoBanner = res.repo.repo_id;
+        showToast("Synced " + res.repo.name + " via " + res.redeemed_via + ".", "success");
+        await loadRepos();
+        await openRepo(res.repo.repo_id);
+      } catch (err) {
+        if (state.pendingInvite) {
+          state.pendingInvite.redeeming = false;
+          state.pendingInvite.error = err.message;
+          render();
+        }
+        showToast(err.message, "error");
+      }
+      return;
+    }
+
     if (ev.target.id === "back-repos-btn") {
       state.view = "repos";
+      state.showShareBox = false;
+      state.shareInviteResult = null;
       setActiveNav();
       await refreshCurrentView();
       return;
@@ -1710,6 +2020,27 @@
         showToast("Token ready (" + shortId(res.token_id_hex) + ", delivered=" + res.delivered + ").", "success");
         form.reset();
         await refreshCurrentView();
+      } else if (form.id === "redeem-link-form") {
+        const link = String(fd.get("link") || "").trim();
+        await inspectInviteLink(link);
+      } else if (form.id === "create-invite-form" && state.selectedRepo) {
+        const capability = String(fd.get("capability") || "read");
+        const expires_secs = Number(fd.get("expires_secs") || 86400);
+        const max_uses = Number(fd.get("max_uses") || 1);
+        const offline_mailbox = form.querySelector('input[name="offline_mailbox"]').checked;
+        const created = await apiFetch("/api/invites", {
+          method: "POST",
+          body: JSON.stringify({
+            repo_id: state.selectedRepo.repo_id,
+            capability,
+            expires_secs,
+            max_uses,
+            offline_mailbox
+          })
+        });
+        state.shareInviteResult = created;
+        showToast("Magic-link invite created.", "success");
+        render();
       } else if (form.id === "create-repo-form") {
         const name = String(fd.get("name") || "").trim();
         const description = String(fd.get("description") || "").trim();
@@ -1799,8 +2130,9 @@
     }
   });
 
+  window.addEventListener("hashchange", handleHashRoute);
   initTheme();
-  refreshCurrentView();
+  refreshCurrentView().then(handleHashRoute);
 })();
 </script>
 </body>
