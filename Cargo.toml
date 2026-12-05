@@ -6,8 +6,7 @@ members = [
     "crates/gitiverse-cob",
     "crates/gitiverse-ci",
     "crates/gitiverse-node",
-    "crates/gitiverse-cli",
-    "crates/git-remote-gitiverse",
+    "crates/gitiverse",
 ]
 
 [workspace.package]

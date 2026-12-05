@@ -33,8 +33,7 @@ class Gitiverse < Formula
 
   def install
     if build.head?
-      system "cargo", "install", *std_cargo_args(path: "crates/gitiverse-cli")
-      system "cargo", "install", *std_cargo_args(path: "crates/git-remote-gitiverse")
+      system "cargo", "install", *std_cargo_args(path: "crates/gitiverse")
     else
       bin.install "gitiverse", "git-remote-gitiverse"
     end

@@ -92,7 +92,7 @@ jobs:
           fi
 
           errors="$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root_version "$root_version" '
-            (["gitiverse-core", "gitiverse-git", "gitiverse-cob", "gitiverse-ci", "gitiverse-node", "gitiverse-cli", "git-remote-gitiverse"]) as $expected
+            (["gitiverse-core", "gitiverse-git", "gitiverse-cob", "gitiverse-ci", "gitiverse-node", "gitiverse"]) as $expected
             | (.workspace_members) as $members
             | [.packages[] | select(.id as $id | $members | index($id))] as $ws
             | (
@@ -129,7 +129,7 @@ jobs:
             printf '%s\n' "$errors" >&2
             exit 1
           fi
-          echo "ok: 7 workspace crates verified at version $root_version"
+          echo "ok: 6 workspace crates verified at version $root_version"
 
       - name: List files packaged for each publishable crate
         run: |
@@ -139,8 +139,7 @@ jobs:
             -p gitiverse-cob \
             -p gitiverse-ci \
             -p gitiverse-node \
-            -p gitiverse-cli \
-            -p git-remote-gitiverse
+            -p gitiverse
 
       - name: Verify crate packaging with cargo publish --locked --dry-run
         run: |
@@ -150,8 +149,7 @@ jobs:
             -p gitiverse-cob \
             -p gitiverse-ci \
             -p gitiverse-node \
-            -p gitiverse-cli \
-            -p git-remote-gitiverse
+            -p gitiverse
 
   required-checks:
     name: Required Checks
@@ -212,7 +210,7 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" -p gitiverse-cli -p git-remote-gitiverse
+          cargo build --release --locked --target "${{ matrix.target }}" -p gitiverse
 
       - name: Package release archive and SHA-256
         run: |
@@ -391,8 +389,7 @@ jobs:
             gitiverse-cob
             gitiverse-ci
             gitiverse-node
-            gitiverse-cli
-            git-remote-gitiverse
+            gitiverse
           )
 
           never_published=()

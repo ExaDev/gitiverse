@@ -53,13 +53,7 @@ fn ensure_remote_helper_bin_dir(fallback_target: &Path) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let status = std::process::Command::new(cargo)
         .current_dir(workspace_root)
-        .args([
-            "build",
-            "-p",
-            "git-remote-gitiverse",
-            "--bin",
-            "git-remote-gitiverse",
-        ])
+        .args(["build", "-p", "gitiverse", "--bin", "git-remote-gitiverse"])
         .arg("--target-dir")
         .arg(fallback_target)
         .status()
