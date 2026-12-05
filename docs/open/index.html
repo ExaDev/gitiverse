@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>Open in Gitiverse</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-alt: #f0f3f6;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-hover: #0550ae;
+      --accent-text: #ffffff;
+      --danger: #cf222e;
+      --focus: #0969da;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #21262d;
+        --border: #30363d;
+        --text: #f0f6fc;
+        --muted: #9198a1;
+        --accent: #2f81f7;
+        --accent-hover: #58a6ff;
+        --accent-text: #ffffff;
+        --danger: #f85149;
+        --focus: #58a6ff;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      min-height: 100%;
+    }
+
+    main {
+      width: 100%;
+      max-width: 42rem;
+      margin: 0 auto;
+      padding: 2rem 1rem 3rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.5rem;
+      max-width: 100%;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--muted);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.2rem 0.65rem;
+      margin-bottom: 0.75rem;
+    }
+
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: 1.5rem;
+      line-height: 1.25;
+    }
+
+    h2 {
+      margin: 1.25rem 0 0.5rem;
+      font-size: 1rem;
+      line-height: 1.35;
+    }
+
+    p {
+      margin: 0 0 1rem;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin: 1.25rem 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0.625rem 1.125rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      font-size: 0.95rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .btn.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn.secondary:hover {
+      border-color: var(--text);
+    }
+
+    a:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .cmd-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: stretch;
+      margin: 0.5rem 0 0.75rem;
+    }
+
+    pre {
+      margin: 0;
+      padding: 0.75rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-width: 100%;
+      flex: 1 1 14rem;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    details {
+      margin-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      padding-top: 1rem;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      min-height: 36px;
+      display: flex;
+      align-items: center;
+    }
+
+    .status {
+      min-height: 1.25rem;
+      font-size: 0.875rem;
+      color: var(--text);
+      margin-bottom: 0;
+    }
+
+    .error-note {
+      color: var(--danger);
+      font-weight: 600;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .card, .btn, pre {
+        border: 1px solid CanvasText;
+      }
+      .btn.primary {
+        border: 2px solid Highlight;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <div class="badge">Zero-Trust Launcher</div>
+
+      <section id="valid-view" hidden>
+        <h1>Accept Private Gitiverse Invite</h1>
+        <p>The invite secret remains solely inside your browser URL fragment (<code>#...</code>) and is never sent to any web server.</p>
+
+        <div class="actions">
+          <a id="open-native-link" class="btn primary" href="#">Open via gitiverse:// handler</a>
+          <a id="open-web-link" class="btn secondary" href="#">Open in local Web UI</a>
+        </div>
+
+        <h2>Or join from your terminal</h2>
+        <div class="cmd-row">
+          <pre id="cli-command">gitiverse join 'gitiverse://invite#...'</pre>
+          <button id="copy-btn" class="btn secondary" type="button">Copy command</button>
+        </div>
+        <p id="copy-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="empty-view" hidden>
+        <h1>Open a Gitiverse Magic Link</h1>
+        <p id="empty-reason">No valid invite payload was found in the URL fragment.</p>
+        <p>To generate a single-use private repository link, start <code>gitiverse daemon start</code>, then run <code>gitiverse share</code> in another terminal inside a committed Git repository and send the printed URL to your peer.</p>
+        <pre># Terminal 1: start the daemon
+gitiverse daemon start
+
+# Terminal 2: share a repository
+cd your-project
+gitiverse share</pre>
+      </section>
+
+      <details>
+        <summary>Install Gitiverse</summary>
+        <p style="margin-top: 0.75rem;">Requires Git 2.30+. Install <code>gitiverse</code> and <code>git-remote-gitiverse</code>, start the daemon, and register the <code>gitiverse://</code> handler required for the button above:</p>
+        <pre>brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
+brew install exadev/gitiverse/gitiverse
+
+# Or install from crates.io:
+cargo install gitiverse
+
+# Start the daemon in foreground (includes local Web UI at http://127.0.0.1:9420)
+# Or on Homebrew: brew services start gitiverse
+gitiverse daemon start
+
+# Required once per machine for "Open via gitiverse:// handler":
+gitiverse install-handler</pre>
+      </details>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var VALID_HASH = /^(?:invite=)?([A-Za-z0-9_-]{16,2048})$/;
+      var validView = document.getElementById("valid-view");
+      var emptyView = document.getElementById("empty-view");
+      var emptyReason = document.getElementById("empty-reason");
+      var nativeLink = document.getElementById("open-native-link");
+      var webLink = document.getElementById("open-web-link");
+      var cliCmd = document.getElementById("cli-command");
+      var copyBtn = document.getElementById("copy-btn");
+      var copyStatus = document.getElementById("copy-status");
+
+      function renderHash() {
+        var raw = (window.location.hash || "").replace(/^#/, "").trim();
+        var match = VALID_HASH.exec(raw);
+        copyStatus.textContent = "";
+
+        if (!match) {
+          validView.hidden = true;
+          emptyView.hidden = false;
+          if (raw.length > 0) {
+            emptyReason.textContent = "The URL fragment does not contain a valid Gitiverse invite token.";
+            emptyReason.classList.add("error-note");
+          } else {
+            emptyReason.textContent = "No invite payload was found in the URL fragment.";
+            emptyReason.classList.remove("error-note");
+          }
+          return;
+        }
+
+        var frag = match[1];
+        var uri = "gitiverse://invite#" + frag;
+        var localWeb = "http://127.0.0.1:9420/#invite=" + frag;
+        var commandText = "gitiverse join '" + uri + "'";
+
+        nativeLink.setAttribute("href", uri);
+        webLink.setAttribute("href", localWeb);
+        cliCmd.textContent = commandText;
+
+        emptyView.hidden = true;
+        validView.hidden = false;
+      }
+
+      copyBtn.addEventListener("click", function () {
+        var text = cliCmd.textContent || "";
+        if (!text) return;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(
+            function () {
+              copyStatus.textContent = "Copied terminal command to clipboard.";
+            },
+            function () {
+              copyStatus.textContent = "Copy failed; select the command text above manually.";
+            }
+          );
+        } else {
+          copyStatus.textContent = "Select and copy the command text above manually.";
+        }
+      });
+
+      window.addEventListener("hashchange", renderHash);
+      renderHash();
+    })();
+  </script>
+</body>
+</html>
