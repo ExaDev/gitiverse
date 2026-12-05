@@ -97,8 +97,6 @@ gitiverse web --listen 127.0.0.1:9420
 
 ## Building and Testing from Source
 
-Note that `Cargo.toml` references the sibling `wire-mesh` workspace at `../../wire-mesh-worktrees/rust-parity/rust/crates/`.
-
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -110,6 +108,6 @@ cargo test --workspace --locked
 
 Tagged pushes matching `v*` trigger `.github/workflows/ci.yml` to build archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, publish the GitHub Release, and run `scripts/render-formula.sh` to update `Formula/gitiverse.rb` on `main`.
 
-The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and queries `https://index.crates.io` via `curl` and `jq` to run `cargo publish --locked --dry-run` once `wire-mesh-core` and `wire-mesh-wire` are indexed at their locked versions (falling back to `cargo package --locked --no-verify --exclude-lockfile` while `wire-mesh` is not yet indexed). On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC has not been registered yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse-cli`, `git-remote-gitiverse`).
+The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all seven publishable workspace crates. On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC is not configured yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse-cli`, `git-remote-gitiverse`).
 
-**One-time `0.1.0` registration prerequisite:** crates.io trusted publishing configures an existing crate rather than creating new crates, so the initial `0.1.0` release must be published once with a crates.io API token before OIDC tag publishing takes over: first publish `wire-mesh-wire` and `wire-mesh-core` (`0.1.0`) from `ExaDev/wire-mesh`, then publish all seven `gitiverse` workspace crates (`0.1.0`) in topological order and register `ExaDev/gitiverse` (`.github/workflows/ci.yml`) as the trusted publisher for each crate on crates.io.
+**One-time registration prerequisite:** crates.io trusted publishing configures an existing crate rather than creating new crates, so a brand-new crate's initial release must be published once with a crates.io API token and registered with `ExaDev/gitiverse` (`.github/workflows/ci.yml`) as its trusted publisher before OIDC tag publishing takes over.
