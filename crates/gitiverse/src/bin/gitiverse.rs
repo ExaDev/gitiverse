@@ -5,10 +5,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use gitiverse::handler::{install_handler, open_url_in_browser, uninstall_handler};
 use gitiverse_ci::CheckStatus;
 use gitiverse_cob::{IssueStatus, OpId, VerdictKind};
 use gitiverse_core::{
-    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, MergePolicy, RepoId, RepoVisibility,
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, InvitePayload, MergePolicy, RepoId,
+    RepoVisibility,
 };
 use gitiverse_node::{
     DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, GITIVERSE_HOME_ENV, IpcPayload,
@@ -22,7 +24,8 @@ use serde::Serialize;
 #[command(
     name = "gitiverse",
     version,
-    about = "Decentralised peer-to-peer Git forge built on wire-mesh"
+    about = "Decentralised peer-to-peer Git forge built on wire-mesh",
+    after_help = "Examples:\n  gitiverse daemon start\n  gitiverse share\n  gitiverse join 'gitiverse://invite#<payload>'\n  gitiverse clone gitiverse://<repo-id>"
 )]
 struct Cli {
     /// Override node home directory (defaults to $GITIVERSE_HOME or ~/.local/share/gitiverse).
@@ -41,6 +44,20 @@ struct Cli {
 enum Command {
     /// Initialise node identity, storage directories, and default config.
     Init(InitArgs),
+    /// Create or share a private repository and generate a clickable magic link.
+    Share(ShareArgs),
+    /// Redeem a magic-link invitation and clone the repository.
+    Join(JoinArgs),
+    /// Clone a repository by magic link or repository ID.
+    Clone(CloneArgs),
+    /// Manage and revoke issued magic-link invitations.
+    Invite(InviteArgs),
+    /// Open a gitiverse:// or launcher magic link in the local Web UI.
+    Open(OpenArgs),
+    /// Register the OS-native gitiverse:// URI protocol handler.
+    InstallHandler,
+    /// Remove the OS-native gitiverse:// URI protocol handler.
+    UninstallHandler,
     /// Manage or run the local gitiverse node daemon.
     Daemon(DaemonArgs),
     /// Serve the embedded local Web UI and JSON API over HTTP.
@@ -69,6 +86,9 @@ struct InitArgs {
     ws_listen: Option<String>,
     #[arg(long)]
     web_listen: Option<String>,
+    /// Disable the default loopback Web UI on 127.0.0.1:9420.
+    #[arg(long)]
+    no_web: bool,
     #[arg(long)]
     relay_hub: bool,
     #[arg(long = "hub")]
@@ -85,6 +105,81 @@ struct InitArgs {
     ci_allow_local: bool,
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Args)]
+struct ShareArgs {
+    /// Optional repository name when creating and sharing the current Git repository.
+    name: Option<String>,
+    /// Share an existing local repository ID instead of creating and pushing the current directory.
+    #[arg(long, value_name = "REPO_ID")]
+    repo: Option<RepoId>,
+    /// Mark newly created repository as public instead of private.
+    #[arg(long)]
+    public: bool,
+    /// Capability granted when the invite link is redeemed.
+    #[arg(long, value_enum, default_value = "read")]
+    cap: CapArg,
+    /// Invite validity and capability duration in seconds.
+    #[arg(long, default_value_t = 86_400)]
+    expires_secs: u64,
+    /// Maximum number of times the invite link can be redeemed.
+    #[arg(long, default_value_t = 1)]
+    max_uses: u32,
+    /// Disable publishing an encrypted offline bundle to connected HubMailboxes.
+    #[arg(long)]
+    no_offline: bool,
+    /// Override HTTPS static launcher base URL.
+    #[arg(long, value_name = "URL")]
+    https_base: Option<String>,
+}
+
+#[derive(Args)]
+struct JoinArgs {
+    /// Magic link (gitiverse://invite#..., https://..., http://127.0.0.1:9420/#invite=..., or raw payload).
+    link: String,
+    /// Destination directory to clone into (defaults to repository name).
+    dest: Option<PathBuf>,
+    /// Redeem access token and sync metadata without running git clone.
+    #[arg(long)]
+    no_clone: bool,
+}
+
+#[derive(Args)]
+struct CloneArgs {
+    /// Magic link, gitiverse://<repo-id> URL, or bare RepoId.
+    target: String,
+    /// Destination directory to clone into.
+    dest: Option<PathBuf>,
+    /// Optional peer ActorId or address hint.
+    #[arg(long)]
+    peer: Option<String>,
+}
+
+#[derive(Args)]
+struct InviteArgs {
+    #[command(subcommand)]
+    action: InviteSubcommand,
+}
+
+#[derive(Subcommand)]
+enum InviteSubcommand {
+    /// List issued magic-link invitations.
+    List,
+    /// Revoke an invitation and any tokens minted from it.
+    Revoke { invite_id_hex: String },
+}
+
+#[derive(Args)]
+struct OpenArgs {
+    /// gitiverse:// URL or magic link to open.
+    url: String,
+    /// Accept and redeem an invite link directly from the command line.
+    #[arg(long)]
+    accept: bool,
+    /// Print the resolved local Web UI or clone action instead of launching a browser.
+    #[arg(long)]
+    no_browser: bool,
 }
 
 #[derive(Args)]
@@ -176,9 +271,9 @@ enum RepoSubcommand {
     List,
     /// Show repository manifest and governance metadata.
     Info { repo_id: RepoId },
-    /// Clone a repository into a working directory via git-remote-gitiverse.
+    /// Clone a repository into a working directory via git-remote-gitiverse or a magic link.
     Clone {
-        repo_id: RepoId,
+        target: String,
         dest: Option<PathBuf>,
         #[arg(long)]
         peer: Option<String>,
@@ -545,9 +640,58 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             });
             Ok(())
         }
+        Command::Share(args) => handle_share(&data_dir, args, json).await,
+        Command::Join(args) => {
+            redeem_and_maybe_clone(&data_dir, args.link, args.dest, args.no_clone, json).await
+        }
+        Command::Clone(args) => {
+            handle_clone(&data_dir, args.target, args.dest, args.peer, json).await
+        }
+        Command::Invite(args) => match args.action {
+            InviteSubcommand::List => {
+                let payload = call_ipc(&data_dir, IpcRequest::InviteList, true).await?;
+                print_payload(json, &payload);
+                Ok(())
+            }
+            InviteSubcommand::Revoke { invite_id_hex } => {
+                let payload =
+                    call_ipc(&data_dir, IpcRequest::InviteRevoke { invite_id_hex }, true).await?;
+                print_payload(json, &payload);
+                Ok(())
+            }
+        },
+        Command::Open(args) => handle_open(&data_dir, args, json).await,
+        Command::InstallHandler => {
+            let bin = std::env::current_exe()?
+                .canonicalize()
+                .or_else(|_| std::env::current_exe())?;
+            let res = install_handler(&bin)?;
+            print_result(json, &res, || {
+                println!(
+                    "Installed gitiverse:// protocol handler ({}) at {}",
+                    res.platform,
+                    res.target_path.display()
+                );
+                println!("  binary: {}", res.binary_path.display());
+            });
+            Ok(())
+        }
+        Command::UninstallHandler => {
+            let res = uninstall_handler()?;
+            print_result(json, &res, || {
+                println!(
+                    "Removed gitiverse:// protocol handler ({}) from {}",
+                    res.platform,
+                    res.target_path.display()
+                );
+            });
+            Ok(())
+        }
         Command::Daemon(args) => match args.action.unwrap_or(DaemonSubcommand::Start) {
             DaemonSubcommand::Start => {
-                let cfg = NodeConfig::load_or_default(&data_dir)?;
+                std::fs::create_dir_all(&data_dir)?;
+                let _ = PersistentIdentity::load_or_generate(&data_dir)?;
+                let cfg = NodeConfig::load_or_init_interactive(&data_dir)?;
                 NodeDaemon::run_foreground(cfg).await
             }
             DaemonSubcommand::Status => {
@@ -680,73 +824,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 print_payload(json, &payload);
                 Ok(())
             }
-            RepoSubcommand::Clone {
-                repo_id,
-                dest,
-                peer,
-            } => {
-                if let Some(ref peer_spec) = peer {
-                    if let Ok(actor) = peer_spec.parse::<ActorId>() {
-                        let _ = call_ipc(
-                            &data_dir,
-                            IpcRequest::RepoSync {
-                                repo_id,
-                                peer: Some(actor),
-                                publish_mailbox: false,
-                            },
-                            false,
-                        )
-                        .await?;
-                    } else {
-                        let _ = call_ipc(
-                            &data_dir,
-                            IpcRequest::PeerConnect {
-                                address: peer_spec.clone(),
-                                expected_peer: None,
-                            },
-                            false,
-                        )
-                        .await?;
-                        let _ = call_ipc(
-                            &data_dir,
-                            IpcRequest::RepoSync {
-                                repo_id,
-                                peer: None,
-                                publish_mailbox: false,
-                            },
-                            false,
-                        )
-                        .await?;
-                    }
-                } else {
-                    let _ = call_ipc(
-                        &data_dir,
-                        IpcRequest::RepoSync {
-                            repo_id,
-                            peer: None,
-                            publish_mailbox: false,
-                        },
-                        true,
-                    )
-                    .await;
-                }
-
-                let dest_dir = dest.unwrap_or_else(|| PathBuf::from(repo_id.to_hex()));
-                let remote_url = format!("gitiverse://{repo_id}");
-                run_git_clone(&data_dir, &remote_url, &dest_dir).await?;
-                #[derive(Serialize)]
-                struct CloneOut {
-                    repo_id: RepoId,
-                    dest: PathBuf,
-                }
-                let out = CloneOut {
-                    repo_id,
-                    dest: dest_dir,
-                };
-                print_result(json, &out, || {
-                    println!("Cloned {} into {}", out.repo_id, out.dest.display());
-                });
-                Ok(())
+            RepoSubcommand::Clone { target, dest, peer } => {
+                handle_clone(&data_dir, target, dest, peer, json).await
             }
             RepoSubcommand::Sync {
                 repo_id,
@@ -1007,6 +1086,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                                 repo_id,
                                 sync_if_missing: false,
                                 include_cobs: false,
+                                peer: None,
                             },
                             true,
                         )
@@ -1180,7 +1260,9 @@ fn init_node_config(data_dir: &Path, args: &InitArgs) -> Result<NodeConfig, Node
     if args.ws_listen.is_some() {
         cfg.ws_listen_addr = args.ws_listen.clone();
     }
-    if args.web_listen.is_some() {
+    if args.no_web {
+        cfg.web_listen_addr = None;
+    } else if args.web_listen.is_some() {
         cfg.web_listen_addr = args.web_listen.clone();
     }
     if args.relay_hub {
@@ -1246,7 +1328,7 @@ async fn call_ipc(
     }
 }
 
-async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), NodeError> {
+fn env_path_with_exe_dir() -> std::ffi::OsString {
     let mut path_env = std::env::var_os("PATH").unwrap_or_default();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -1257,12 +1339,15 @@ async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), No
             path_env = joined;
         }
     }
+    path_env
+}
 
+async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), NodeError> {
     let output = tokio::process::Command::new("git")
         .arg("clone")
         .arg(url)
         .arg(dest)
-        .env("PATH", path_env)
+        .env("PATH", env_path_with_exe_dir())
         .env(GITIVERSE_HOME_ENV, data_dir)
         .output()
         .await?;
@@ -1273,6 +1358,516 @@ async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), No
         )));
     }
     Ok(())
+}
+
+async fn run_git_push(data_dir: &Path, repo_root: &Path, url: &str) -> Result<(), NodeError> {
+    let path_env = env_path_with_exe_dir();
+    let branches_out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["push", url, "--all"])
+        .env("PATH", &path_env)
+        .env(GITIVERSE_HOME_ENV, data_dir)
+        .output()
+        .await?;
+    if !branches_out.status.success() {
+        return Err(NodeError::Sync(format!(
+            "git push --all failed: {}",
+            String::from_utf8_lossy(&branches_out.stderr).trim()
+        )));
+    }
+
+    let tag_list_out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["tag", "-l"])
+        .output()
+        .await?;
+    if tag_list_out.status.success()
+        && !String::from_utf8_lossy(&tag_list_out.stdout)
+            .trim()
+            .is_empty()
+    {
+        let tags_out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["push", url, "--tags"])
+            .env("PATH", path_env)
+            .env(GITIVERSE_HOME_ENV, data_dir)
+            .output()
+            .await?;
+        if !tags_out.status.success() {
+            return Err(NodeError::Sync(format!(
+                "git push --tags failed: {}",
+                String::from_utf8_lossy(&tags_out.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sanitise_clone_dir_name(name: &str, repo_id: &RepoId) -> String {
+    let filtered: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let trimmed = filtered.trim_start_matches(['.', '-']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        repo_id.to_hex()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len() && input.is_char_boundary(prefix.len()) {
+        let (head, tail) = input.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn parse_repo_url_or_id(raw: &str) -> Option<(RepoId, Option<String>)> {
+    let trimmed = raw.trim();
+    if let Ok(repo_id) = trimmed.parse::<RepoId>() {
+        return Some((repo_id, None));
+    }
+    let rest = strip_prefix_ci(trimmed, "gitiverse://")?;
+    if strip_prefix_ci(rest, "invite#").is_some() || strip_prefix_ci(rest, "invite/").is_some() {
+        return None;
+    }
+    let clean = rest.trim_end_matches('/');
+    if let Some((left, right)) = clean.split_once('/') {
+        let repo_id = right
+            .parse::<RepoId>()
+            .or_else(|_| RepoId::from_hex(right))
+            .ok()?;
+        let peer_hint = (!left.is_empty()).then(|| left.to_owned());
+        return Some((repo_id, peer_hint));
+    }
+    let repo_id = clean
+        .parse::<RepoId>()
+        .or_else(|_| RepoId::from_hex(clean))
+        .ok()?;
+    Some((repo_id, None))
+}
+
+fn resolve_open_web_url(url: &str, web_listen_addr: &str) -> Result<String, NodeError> {
+    let base = format!("http://{}", web_listen_addr.trim().trim_end_matches('/'));
+    if let Ok(payload) = InvitePayload::parse_any_link(url) {
+        return Ok(payload.to_local_web_url(&base));
+    }
+    if let Some((repo_id, _)) = parse_repo_url_or_id(url) {
+        return Ok(format!("{base}/#repo={repo_id}"));
+    }
+    Err(NodeError::InvalidInput(format!(
+        "unsupported URL for `gitiverse open`: {url:?}"
+    )))
+}
+
+async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<(), NodeError> {
+    let repo_id = match args.repo {
+        Some(id) => id,
+        None => {
+            let root_out = tokio::process::Command::new("git")
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .await?;
+            if !root_out.status.success() {
+                return Err(NodeError::InvalidInput(
+                    "current directory is not inside a Git repository; pass --repo <repo-id> or run inside a Git working tree".to_owned(),
+                ));
+            }
+            let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
+            let head_out = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()
+                .await?;
+            if !head_out.status.success() {
+                return Err(NodeError::InvalidInput(
+                    "Git repository has no commits yet; commit at least once before sharing"
+                        .to_owned(),
+                ));
+            }
+
+            let name = args
+                .name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    repo_root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "repo".to_owned());
+
+            let visibility = if args.public {
+                RepoVisibility::Public
+            } else {
+                RepoVisibility::Private
+            };
+            let created = call_ipc(
+                data_dir,
+                IpcRequest::RepoCreate {
+                    name,
+                    description: String::new(),
+                    visibility,
+                    merge_policy: MergePolicy {
+                        quorum: 1,
+                        required_checks: Vec::new(),
+                        require_signed_refs: true,
+                    },
+                    maintainers: Vec::new(),
+                },
+                false,
+            )
+            .await?;
+            let IpcPayload::Repo(st) = created else {
+                return Err(NodeError::Ipc(
+                    "unexpected daemon response to RepoCreate".to_owned(),
+                ));
+            };
+            run_git_push(data_dir, &repo_root, &format!("gitiverse://{}", st.repo_id)).await?;
+            st.repo_id
+        }
+    };
+
+    let payload = call_ipc(
+        data_dir,
+        IpcRequest::InviteCreate {
+            repo_id,
+            capability: args.cap.as_verb().to_owned(),
+            expires_secs: args.expires_secs,
+            max_uses: args.max_uses,
+            offline_mailbox: !args.no_offline,
+            https_launcher_base: args.https_base,
+        },
+        false,
+    )
+    .await?;
+    print_payload(json, &payload);
+    Ok(())
+}
+
+async fn redeem_and_maybe_clone(
+    data_dir: &Path,
+    link: String,
+    dest: Option<PathBuf>,
+    no_clone: bool,
+    json: bool,
+) -> Result<(), NodeError> {
+    let payload = call_ipc(data_dir, IpcRequest::InviteRedeem { link }, false).await?;
+    let IpcPayload::InviteRedeemed(res) = payload else {
+        return Err(NodeError::Ipc(
+            "unexpected daemon response to InviteRedeem".to_owned(),
+        ));
+    };
+
+    let dest_dir = if no_clone {
+        None
+    } else {
+        let dir = dest.unwrap_or_else(|| {
+            PathBuf::from(sanitise_clone_dir_name(&res.repo.name, &res.repo.repo_id))
+        });
+        let remote_url = format!("gitiverse://{}/{}", res.peer_actor, res.repo.repo_id);
+        run_git_clone(data_dir, &remote_url, &dir).await?;
+        Some(dir)
+    };
+
+    #[derive(Serialize)]
+    struct JoinOut {
+        repo_id: RepoId,
+        repo_name: String,
+        capability: String,
+        peer_actor: ActorId,
+        redeemed_via: String,
+        dest: Option<PathBuf>,
+    }
+    let out = JoinOut {
+        repo_id: res.repo.repo_id,
+        repo_name: res.repo.name,
+        capability: res.capability,
+        peer_actor: res.peer_actor,
+        redeemed_via: res.redeemed_via,
+        dest: dest_dir,
+    };
+    print_result(json, &out, || {
+        println!(
+            "Joined repository {} ({}) via {}",
+            out.repo_name, out.repo_id, out.redeemed_via
+        );
+        println!("  peer:       {}", out.peer_actor);
+        println!("  capability: {}", out.capability);
+        if let Some(d) = &out.dest {
+            println!("  cloned_to:  {}", d.display());
+        } else {
+            println!(
+                "  clone:      git clone gitiverse://{}/{}",
+                out.peer_actor, out.repo_id
+            );
+        }
+    });
+    Ok(())
+}
+
+async fn handle_clone(
+    data_dir: &Path,
+    target: String,
+    dest: Option<PathBuf>,
+    peer: Option<String>,
+    json: bool,
+) -> Result<(), NodeError> {
+    if let Some((repo_id, url_peer)) = parse_repo_url_or_id(&target) {
+        let effective_peer = peer.or(url_peer);
+        let mut target_actor: Option<ActorId> = None;
+        if let Some(ref peer_spec) = effective_peer {
+            if let Ok(actor) = peer_spec.parse::<ActorId>() {
+                target_actor = Some(actor);
+                let _ = call_ipc(
+                    data_dir,
+                    IpcRequest::RepoSync {
+                        repo_id,
+                        peer: Some(actor),
+                        publish_mailbox: false,
+                    },
+                    false,
+                )
+                .await?;
+            } else if let Some((actor_hex, addr)) = peer_spec.split_once('@')
+                && let Ok(actor) = actor_hex.parse::<ActorId>()
+            {
+                target_actor = Some(actor);
+                let _ = call_ipc(
+                    data_dir,
+                    IpcRequest::PeerConnect {
+                        address: addr.to_owned(),
+                        expected_peer: Some(actor),
+                    },
+                    false,
+                )
+                .await?;
+                let _ = call_ipc(
+                    data_dir,
+                    IpcRequest::RepoSync {
+                        repo_id,
+                        peer: Some(actor),
+                        publish_mailbox: false,
+                    },
+                    false,
+                )
+                .await?;
+            } else {
+                let _ = call_ipc(
+                    data_dir,
+                    IpcRequest::PeerConnect {
+                        address: peer_spec.clone(),
+                        expected_peer: None,
+                    },
+                    false,
+                )
+                .await?;
+                let _ = call_ipc(
+                    data_dir,
+                    IpcRequest::RepoSync {
+                        repo_id,
+                        peer: None,
+                        publish_mailbox: false,
+                    },
+                    false,
+                )
+                .await?;
+            }
+        } else {
+            let _ = call_ipc(
+                data_dir,
+                IpcRequest::RepoSync {
+                    repo_id,
+                    peer: None,
+                    publish_mailbox: false,
+                },
+                true,
+            )
+            .await;
+        }
+
+        let dest_dir = dest.unwrap_or_else(|| PathBuf::from(repo_id.to_hex()));
+        let remote_url = match target_actor {
+            Some(actor) => format!("gitiverse://{actor}/{repo_id}"),
+            None => format!("gitiverse://{repo_id}"),
+        };
+        run_git_clone(data_dir, &remote_url, &dest_dir).await?;
+        #[derive(Serialize)]
+        struct CloneOut {
+            repo_id: RepoId,
+            dest: PathBuf,
+        }
+        let out = CloneOut {
+            repo_id,
+            dest: dest_dir,
+        };
+        print_result(json, &out, || {
+            println!("Cloned {} into {}", out.repo_id, out.dest.display());
+        });
+        return Ok(());
+    }
+
+    if InvitePayload::parse_any_link(&target).is_ok() {
+        return redeem_and_maybe_clone(data_dir, target, dest, false, json).await;
+    }
+
+    Err(NodeError::InvalidInput(format!(
+        "unrecognised clone target {target:?}: expected a magic invite link, gitiverse://<repo-id>, or gitiverse:<hex>"
+    )))
+}
+
+async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), NodeError> {
+    let status = call_ipc(data_dir, IpcRequest::Status, false).await.ok();
+    let web_addr = match status {
+        Some(IpcPayload::Status(st)) => st.web_listen_addr,
+        _ => None,
+    };
+
+    if let Ok(payload) = InvitePayload::parse_any_link(&args.url) {
+        if args.accept {
+            let redeemed = call_ipc(
+                data_dir,
+                IpcRequest::InviteRedeem {
+                    link: args.url.clone(),
+                },
+                false,
+            )
+            .await?;
+            if !args.no_browser
+                && let Some(ref addr) = web_addr
+                && let IpcPayload::InviteRedeemed(ref res) = redeemed
+            {
+                let target_url = format!(
+                    "http://{}/#repo={}",
+                    addr.trim_end_matches('/'),
+                    res.repo.repo_id
+                );
+                open_url_in_browser(&target_url)?;
+            }
+            print_payload(json, &redeemed);
+            return Ok(());
+        }
+
+        let target_url = web_addr
+            .as_deref()
+            .map(|addr| resolve_open_web_url(&args.url, addr))
+            .transpose()?;
+        if !args.no_browser
+            && let Some(ref url) = target_url
+        {
+            open_url_in_browser(url)?;
+        }
+
+        #[derive(Serialize)]
+        struct OpenInviteOut {
+            kind: &'static str,
+            invite_id_hex: String,
+            repo_id: RepoId,
+            repo_name: Option<String>,
+            peer_actor: ActorId,
+            capability: Option<String>,
+            web_ui_url: Option<String>,
+            uri: String,
+        }
+        let out = OpenInviteOut {
+            kind: "invite",
+            invite_id_hex: payload.invite_id_hex(),
+            repo_id: payload.repo_id,
+            repo_name: payload.repo_name.clone(),
+            peer_actor: payload.peer_actor,
+            capability: payload.capability.clone(),
+            web_ui_url: target_url.clone(),
+            uri: payload.to_uri(),
+        };
+        print_result(json, &out, || {
+            println!(
+                "Invite {} for repository {}",
+                out.invite_id_hex, out.repo_id
+            );
+            if let Some(ref name) = out.repo_name {
+                println!("  name:       {name}");
+            }
+            println!("  peer:       {}", out.peer_actor);
+            if let Some(ref cap) = out.capability {
+                println!("  capability: {cap}");
+            }
+            if let Some(ref url) = out.web_ui_url {
+                if args.no_browser {
+                    println!("  web_ui:     {url}");
+                } else {
+                    println!("Opened local Web UI confirmation prompt at {url}");
+                }
+            } else {
+                println!("Start `gitiverse daemon` (Web UI) or run:");
+                println!("  gitiverse join '{}'", out.uri);
+            }
+        });
+        return Ok(());
+    }
+
+    if let Some((repo_id, _)) = parse_repo_url_or_id(&args.url) {
+        if args.accept {
+            let _ = call_ipc(
+                data_dir,
+                IpcRequest::RepoSync {
+                    repo_id,
+                    peer: None,
+                    publish_mailbox: false,
+                },
+                false,
+            )
+            .await?;
+        }
+        let target_url = web_addr
+            .as_deref()
+            .map(|addr| resolve_open_web_url(&args.url, addr))
+            .transpose()?;
+        if !args.no_browser
+            && let Some(ref url) = target_url
+        {
+            open_url_in_browser(url)?;
+        }
+
+        #[derive(Serialize)]
+        struct OpenRepoOut {
+            kind: &'static str,
+            repo_id: RepoId,
+            web_ui_url: Option<String>,
+        }
+        let out = OpenRepoOut {
+            kind: "repo",
+            repo_id,
+            web_ui_url: target_url,
+        };
+        print_result(json, &out, || {
+            if let Some(ref url) = out.web_ui_url {
+                if args.no_browser {
+                    println!("Web UI URL: {url}");
+                } else {
+                    println!("Opened repository {} at {url}", out.repo_id);
+                }
+            } else {
+                println!("Repository {}", out.repo_id);
+                println!("  clone: git clone gitiverse://{}", out.repo_id);
+            }
+        });
+        return Ok(());
+    }
+
+    Err(NodeError::InvalidInput(format!(
+        "unsupported URL for `gitiverse open`: {:?}",
+        args.url
+    )))
 }
 
 fn print_result<T: Serialize, F: FnOnce()>(json: bool, value: &T, human: F) {
@@ -1390,6 +1985,45 @@ fn print_payload(json: bool, payload: &IpcPayload) {
                 );
             }
         }
+        IpcPayload::InviteCreated(res) => {
+            println!("Created magic link for {}", res.record.repo_id);
+            println!("  invite_id:      {}", res.record.invite_id_hex);
+            println!("  capability:     {}", res.record.capability);
+            println!("  max_uses:       {}", res.record.max_uses);
+            println!("  https_link:     {}", res.https_launcher_url);
+            println!("  uri:            {}", res.uri);
+            println!("  local_web_link: {}", res.local_web_url);
+            println!("  cli_command:    gitiverse join '{}'", res.uri);
+        }
+        IpcPayload::Invites(list) => {
+            if list.is_empty() {
+                println!("No invitations issued");
+            } else {
+                for inv in list {
+                    println!(
+                        "{}  repo={}  cap={}  uses={}/{}  revoked={}",
+                        inv.invite_id_hex,
+                        inv.repo_id,
+                        inv.capability,
+                        inv.uses,
+                        inv.max_uses,
+                        inv.revoked
+                    );
+                }
+            }
+        }
+        IpcPayload::InviteRevoked(rec) => {
+            println!(
+                "Revoked invite {} (repo={})",
+                rec.invite_id_hex, rec.repo_id
+            );
+        }
+        IpcPayload::InviteRedeemed(res) => {
+            println!(
+                "Joined {} ({}) from {} via {} [capability: {}]",
+                res.repo.name, res.repo.repo_id, res.peer_actor, res.redeemed_via, res.capability
+            );
+        }
         IpcPayload::Issue(i) => {
             println!("{} [{:?}] {}", i.id, i.status, i.title);
             println!("  author: {}", i.author);
@@ -1474,6 +2108,10 @@ mod tests {
         };
         let cfg = init_node_config(tmp.path(), &args).unwrap();
         assert_eq!(cfg.listen_addr, DEFAULT_INTERACTIVE_LISTEN_ADDR);
+        assert_eq!(
+            cfg.web_listen_addr.as_deref(),
+            Some(DEFAULT_WEB_LISTEN_ADDR)
+        );
         assert_eq!(cfg.upstream_hubs, vec![DEFAULT_PUBLIC_HUB.to_owned()]);
         assert!(cfg.tailscale.enabled);
         assert!(cfg.lan_discovery.enabled);
@@ -1500,11 +2138,12 @@ mod tests {
         assert!(!custom_cfg.tailscale.enabled);
         assert!(!custom_cfg.lan_discovery.enabled);
 
-        let cli_no_hub = Cli::try_parse_from(["gitiverse", "init", "--no-hub"]).unwrap();
-        let Command::Init(no_hub_args) = cli_no_hub.command else {
+        let cli_no_web =
+            Cli::try_parse_from(["gitiverse", "init", "--no-hub", "--no-web"]).unwrap();
+        let Command::Init(no_web_args) = cli_no_web.command else {
             panic!("expected Init");
         };
-        let isolated = init_node_config(tmp.path(), &no_hub_args).unwrap();
+        let isolated = init_node_config(tmp.path(), &no_web_args).unwrap();
         assert!(isolated.upstream_hubs.is_empty());
         assert_eq!(isolated.web_listen_addr, None);
 
@@ -1528,5 +2167,82 @@ mod tests {
             panic!("expected Web");
         };
         assert_eq!(web_args.listen.as_deref(), Some("127.0.0.1:9499"));
+    }
+
+    #[test]
+    fn parses_new_sharing_and_handler_subcommands() {
+        let share =
+            Cli::try_parse_from(["gitiverse", "share", "--cap", "write", "--no-offline"]).unwrap();
+        assert!(matches!(share.command, Command::Share(_)));
+
+        let join =
+            Cli::try_parse_from(["gitiverse", "join", "gitiverse://invite#abc", "out"]).unwrap();
+        assert!(matches!(join.command, Command::Join(_)));
+
+        let clone = Cli::try_parse_from(["gitiverse", "clone", "gitiverse://invite#abc"]).unwrap();
+        assert!(matches!(clone.command, Command::Clone(_)));
+
+        let repo_clone =
+            Cli::try_parse_from(["gitiverse", "repo", "clone", "gitiverse://invite#abc"]).unwrap();
+        assert!(matches!(repo_clone.command, Command::Repo(_)));
+
+        let inv_list = Cli::try_parse_from(["gitiverse", "invite", "list"]).unwrap();
+        assert!(matches!(inv_list.command, Command::Invite(_)));
+
+        let inv_revoke =
+            Cli::try_parse_from(["gitiverse", "invite", "revoke", "0123456789abcdef"]).unwrap();
+        assert!(matches!(inv_revoke.command, Command::Invite(_)));
+
+        let open_cmd = Cli::try_parse_from([
+            "gitiverse",
+            "open",
+            "--accept",
+            "--no-browser",
+            "gitiverse://invite#abc",
+        ])
+        .unwrap();
+        assert!(matches!(open_cmd.command, Command::Open(_)));
+
+        let install_cmd = Cli::try_parse_from(["gitiverse", "install-handler"]).unwrap();
+        assert!(matches!(install_cmd.command, Command::InstallHandler));
+
+        let uninstall_cmd = Cli::try_parse_from(["gitiverse", "uninstall-handler"]).unwrap();
+        assert!(matches!(uninstall_cmd.command, Command::UninstallHandler));
+    }
+
+    #[test]
+    fn sanitises_clone_dir_names_and_resolves_open_urls() {
+        let repo_id = RepoId::from_bytes([0x42; 32]);
+        assert_eq!(sanitise_clone_dir_name("my-repo", &repo_id), "my-repo");
+        assert_eq!(sanitise_clone_dir_name("../evil", &repo_id), "evil");
+        assert_eq!(sanitise_clone_dir_name("--flag", &repo_id), "flag");
+        assert_eq!(
+            sanitise_clone_dir_name(".../..", &repo_id),
+            repo_id.to_hex()
+        );
+        assert_eq!(sanitise_clone_dir_name("", &repo_id), repo_id.to_hex());
+
+        let invite = InvitePayload::new(
+            repo_id,
+            ActorId::from_bytes([0x11; 32]),
+            [0x22; 16],
+            None,
+            None,
+            Some("secret".to_owned()),
+            Some(CAP_READ.to_owned()),
+        );
+        let uri = invite.to_uri();
+        let resolved_inv = resolve_open_web_url(&uri, "127.0.0.1:9420").unwrap();
+        assert_eq!(
+            resolved_inv,
+            format!("http://127.0.0.1:9420/#invite={}", invite.encode_fragment())
+        );
+
+        let repo_url = format!("gitiverse://{repo_id}");
+        let resolved_repo = resolve_open_web_url(&repo_url, "127.0.0.1:9420").unwrap();
+        assert_eq!(
+            resolved_repo,
+            format!("http://127.0.0.1:9420/#repo={repo_id}")
+        );
     }
 }
