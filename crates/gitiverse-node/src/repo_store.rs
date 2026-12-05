@@ -79,6 +79,7 @@ pub struct RepoStore {
     tracker: RwLock<SignedRefTracker>,
     cob_lock: AsyncMutex<()>,
     ref_lock: AsyncMutex<()>,
+    peers_lock: AsyncMutex<()>,
 }
 
 impl RepoStore {
@@ -112,6 +113,7 @@ impl RepoStore {
             tracker: RwLock::new(tracker),
             cob_lock: AsyncMutex::new(()),
             ref_lock: AsyncMutex::new(()),
+            peers_lock: AsyncMutex::new(()),
         })
     }
 
@@ -134,6 +136,35 @@ impl RepoStore {
 
     fn peer_info_key(repo_id: &RepoId) -> String {
         format!("repos/{}/peer_info.json", repo_id.to_hex())
+    }
+
+    fn peers_key(repo_id: &RepoId) -> String {
+        format!("repos/{}/peers.json", repo_id.to_hex())
+    }
+
+    /// Records a peer [`ActorId`] known to host or grant access for `repo_id`.
+    pub async fn record_repo_peer(&self, repo_id: &RepoId, peer: ActorId) -> Result<(), NodeError> {
+        let _guard = self.peers_lock.lock().await;
+        let key = Self::peers_key(repo_id);
+        let mut peers: Vec<ActorId> = match self.storage.get(&key).await? {
+            Some(raw) => serde_json::from_slice(&raw)?,
+            None => Vec::new(),
+        };
+        if !peers.contains(&peer) {
+            peers.push(peer);
+            let bytes = serde_json::to_vec(&peers)?;
+            self.storage.set(&key, bytes).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns recorded peer [`ActorId`]s associated with `repo_id` in insertion order.
+    pub async fn list_repo_peers(&self, repo_id: &RepoId) -> Result<Vec<ActorId>, NodeError> {
+        let _guard = self.peers_lock.lock().await;
+        let Some(raw) = self.storage.get(&Self::peers_key(repo_id)).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_slice(&raw)?)
     }
 
     fn sigref_key(repo_id: &RepoId, signer_hex: &str) -> String {

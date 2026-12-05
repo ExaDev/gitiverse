@@ -257,16 +257,29 @@ impl NodeConfig {
         }
     }
 
-    /// Creates interactive zero-config node defaults for `gitiverse init` (`0.0.0.0:9418`, public hub `wss://mesh.exadev.io/`, LAN and Tailscale discovery enabled).
+    /// Creates interactive zero-config node defaults for `gitiverse init` and first-run `gitiverse daemon` (`0.0.0.0:9418`, local Web UI `127.0.0.1:9420`, public hub `wss://mesh.exadev.io/`, LAN and Tailscale discovery enabled).
     #[must_use]
     pub fn interactive_defaults(data_dir: impl Into<PathBuf>) -> Self {
         let mut cfg = Self::with_data_dir(data_dir);
         cfg.listen_addr = DEFAULT_INTERACTIVE_LISTEN_ADDR.to_owned();
+        cfg.web_listen_addr = Some(DEFAULT_WEB_LISTEN_ADDR.to_owned());
         cfg.upstream_hubs = vec![DEFAULT_PUBLIC_HUB.to_owned()];
         cfg.lan_discovery.enabled = true;
         cfg.tailscale.enabled = true;
         cfg.auto_dial_discovered_peers = true;
         cfg
+    }
+
+    /// Loads `config.toml` from `data_dir`, initialising and saving interactive zero-config defaults if no config exists yet.
+    pub fn load_or_init_interactive(data_dir: &Path) -> Result<Self, NodeError> {
+        let path = Self::config_file_path(data_dir);
+        if path.exists() {
+            Self::load_or_default(data_dir)
+        } else {
+            let cfg = Self::interactive_defaults(data_dir);
+            cfg.save()?;
+            Ok(cfg)
+        }
     }
 
     /// Creates default configuration resolving `data_dir` from `$GITIVERSE_HOME` or `~/.local/share/gitiverse`.
@@ -535,6 +548,10 @@ mod tests {
     fn interactive_defaults_enable_zero_config_discovery() {
         let cfg = NodeConfig::interactive_defaults("/tmp/gitiverse-interactive");
         assert_eq!(cfg.listen_addr, DEFAULT_INTERACTIVE_LISTEN_ADDR);
+        assert_eq!(
+            cfg.web_listen_addr.as_deref(),
+            Some(DEFAULT_WEB_LISTEN_ADDR)
+        );
         assert_eq!(cfg.upstream_hubs, vec![DEFAULT_PUBLIC_HUB.to_owned()]);
         assert!(cfg.lan_discovery.enabled);
         assert!(cfg.tailscale.enabled);
@@ -542,10 +559,19 @@ mod tests {
 
         let hermetic = NodeConfig::with_data_dir("/tmp/gitiverse-hermetic");
         assert_eq!(hermetic.listen_addr, DEFAULT_LISTEN_ADDR);
+        assert_eq!(hermetic.web_listen_addr, None);
         assert!(hermetic.upstream_hubs.is_empty());
         assert!(!hermetic.lan_discovery.enabled);
         assert!(!hermetic.tailscale.enabled);
         assert!(hermetic.auto_dial_discovered_peers);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let initialized = NodeConfig::load_or_init_interactive(tmp.path()).unwrap();
+        assert_eq!(
+            initialized.web_listen_addr.as_deref(),
+            Some(DEFAULT_WEB_LISTEN_ADDR)
+        );
+        assert!(NodeConfig::config_file_path(tmp.path()).exists());
     }
 
     #[test]
