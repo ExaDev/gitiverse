@@ -6,6 +6,8 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod handler;
+
 pub use gitiverse_ci as ci;
 pub use gitiverse_cob as cob;
 pub use gitiverse_core as core;

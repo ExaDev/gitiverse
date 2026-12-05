@@ -25,6 +25,13 @@ fn parse_gitiverse_url(url: &str) -> Result<ParsedTarget, NodeError> {
             "unsupported remote URL {url:?}: expected gitiverse://<repo-id>"
         ))
     })?;
+    if rest.get(..7).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("invite#") || prefix.eq_ignore_ascii_case("invite/")
+    }) {
+        return Err(NodeError::InvalidInput(
+            "magic invite links must be redeemed first: run `gitiverse join <link>` or `gitiverse clone <link>`".to_owned(),
+        ));
+    }
     let trimmed = rest.trim_end_matches('/');
 
     let (peer_part, repo_part) = if let Some((left, right)) = trimmed.split_once('/') {
@@ -203,6 +210,7 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                     repo_id: parsed.repo_id,
                     sync_if_missing: !for_push,
                     include_cobs: false,
+                    peer: parsed.peer_actor,
                 },
             )
             .await?;
@@ -278,6 +286,7 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                     repo_id: parsed.repo_id,
                     wants: want_list,
                     haves,
+                    peer: parsed.peer_actor,
                 },
             )
             .await?;
@@ -511,5 +520,10 @@ mod tests {
         assert_eq!(p3.repo_id, RepoId::from_hex(&hex).unwrap());
         assert_eq!(p3.peer_actor, Some(ActorId::from_hex(&actor_hex).unwrap()));
         assert_eq!(p3.peer_addr.as_deref(), Some("127.0.0.1:9418"));
+
+        let p4 = parse_gitiverse_url(&format!("gitiverse://{actor_hex}/gitiverse:{hex}")).unwrap();
+        assert_eq!(p4.repo_id, RepoId::from_hex(&hex).unwrap());
+        assert_eq!(p4.peer_actor, Some(ActorId::from_hex(&actor_hex).unwrap()));
+        assert_eq!(p4.peer_addr, None);
     }
 }
