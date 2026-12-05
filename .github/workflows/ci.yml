@@ -240,11 +240,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Generate a token for the formula update push
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        with:
+          client-id: Iv23liLMzahHqi38Qo4c
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
       - name: Check out gitiverse main branch
         uses: actions/checkout@v4
         with:
           ref: main
           path: repo
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
