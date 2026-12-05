@@ -709,13 +709,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "git-remote-gitiverse"
+name = "gitiverse"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "gitiverse-ci",
+ "gitiverse-cob",
  "gitiverse-core",
  "gitiverse-git",
  "gitiverse-node",
  "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -738,22 +744,6 @@ dependencies = [
  "toml",
  "wire-mesh-core",
  "wire-mesh-wire",
-]
-
-[[package]]
-name = "gitiverse-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "gitiverse-ci",
- "gitiverse-cob",
- "gitiverse-core",
- "gitiverse-node",
- "hex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

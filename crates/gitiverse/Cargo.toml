@@ -1,22 +1,28 @@
 [package]
-name = "gitiverse-cli"
-description = "Command-line interface for the gitiverse peer-to-peer Git forge"
+name = "gitiverse"
+description = "Decentralised peer-to-peer Git forge built on wire-mesh (CLI, Git remote helper, and unified library facade)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "../../README.md"
 keywords = ["git", "cli", "p2p", "forge", "gitiverse"]
 categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [[bin]]
 name = "gitiverse"
-path = "src/main.rs"
+path = "src/bin/gitiverse.rs"
+
+[[bin]]
+name = "git-remote-gitiverse"
+path = "src/bin/git-remote-gitiverse.rs"
 
 [dependencies]
 gitiverse-core = { workspace = true }
-gitiverse-ci = { workspace = true }
+gitiverse-git = { workspace = true }
 gitiverse-cob = { workspace = true }
+gitiverse-ci = { workspace = true }
 gitiverse-node = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }

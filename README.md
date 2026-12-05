@@ -11,8 +11,7 @@ Decentralised peer-to-peer Git forge built on `wire-mesh`.
 - **`gitiverse-cob`**: Signed causal DAGs stored under `refs/cobs/*` and folded into strongly eventually consistent governance (`GovernanceState`), issue (`IssueState`), and pull-request (`PatchState`) projections with maintainer quorum checks.
 - **`gitiverse-ci`**: Declarative `.gitiverse/ci.{yml,yaml,toml}` specifications, signed check attestations (`CheckAttestation`), merge-gate enforcement (`evaluate_merge_gate`), container sandbox execution (`ContainerSandbox`), and opt-in allowlisted local execution (`LocalProcessSandbox`).
 - **`gitiverse-node`**: Uniform node daemon and runtime binding mTLS/WebSocket transports (with WebPKI root verification for `wss://`), optional `RelayHub` and `HubMailbox`, zero-config Tailscale discovery, UDP multicast LAN discovery, automatic hub/LAN-to-direct mTLS upgrades, bulk packfile streaming (`BulkSender` / `BulkReceiver`), live capability revocation (`RevocationStore`), CI runner orchestration, an embedded pure-Rust Axum Web UI, and Unix domain socket IPC (`0600`).
-- **`gitiverse-cli` (`gitiverse`)**: CLI client for initialising nodes, managing the background daemon, launching the local Web UI (`gitiverse web`), adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks.
-- **`git-remote-gitiverse`**: Standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
+- **`gitiverse`**: Unified crate exposing the library facade (`core`, `git`, `cob`, `ci`, `node`), the `gitiverse` CLI client/daemon (initialising nodes, managing the background daemon, launching the local Web UI with `gitiverse web`, adding/connecting peers, creating and syncing repositories, minting/granting/revoking capability tokens, managing issues and PRs, and running/attesting CI checks), and the `git-remote-gitiverse` standard `gitremote-helpers(7)` binary enabling `git clone`, `git fetch`, and `git push` against `gitiverse://<repo-id>` URLs.
 
 ## Installation
 
@@ -39,10 +38,10 @@ brew services start gitiverse
 
 ### crates.io
 
-Once `0.1.0` is published on crates.io, install both binaries directly with Cargo:
+Install both `gitiverse` and `git-remote-gitiverse` binaries directly with Cargo:
 
 ```sh
-cargo install gitiverse-cli git-remote-gitiverse
+cargo install gitiverse
 ```
 
 ## Quick Start
@@ -108,6 +107,6 @@ cargo test --workspace --locked
 
 Tagged pushes matching `v*` trigger `.github/workflows/ci.yml` to build archives for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux`, publish the GitHub Release, and run `scripts/render-formula.sh` to update `Formula/gitiverse.rb` on `main`.
 
-The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all seven publishable workspace crates. On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC is not configured yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse-cli`, `git-remote-gitiverse`).
+The `crates` job verifies workspace crate metadata, root version alignment, and internal sibling constraints via `cargo metadata --locked --no-deps --format-version 1` and `jq`, lists packaged files with `cargo package --locked --list`, and runs `cargo publish --locked --dry-run` across all six publishable workspace crates. On `v*` tag pushes, `publish-crates` runs after `ci`, `crates`, and `release` so Homebrew and GitHub Release publishing are never blocked if crates.io OIDC is not configured yet: it checks `https://index.crates.io` readiness via `curl` and `jq`, exchanges a short-lived OIDC token via `rust-lang/crates-io-auth-action` (`id-token: write`, no stored registry secret), and publishes unpublished workspace crates via `cargo publish --locked` in dependency order (`gitiverse-core`, `gitiverse-git`, `gitiverse-cob`, `gitiverse-ci`, `gitiverse-node`, `gitiverse`).
 
 **One-time registration prerequisite:** crates.io trusted publishing configures an existing crate rather than creating new crates, so a brand-new crate's initial release must be published once with a crates.io API token and registered with `ExaDev/gitiverse` (`.github/workflows/ci.yml`) as its trusted publisher before OIDC tag publishing takes over.
