@@ -232,6 +232,10 @@ pub struct NodeConfig {
     pub tailscale: TailscaleConfig,
     #[serde(default = "default_true")]
     pub auto_dial_discovered_peers: bool,
+    #[serde(default)]
+    pub event_driven_sync: bool,
+    #[serde(default)]
+    pub background_sync_interval_secs: Option<u64>,
 }
 
 impl NodeConfig {
@@ -254,10 +258,12 @@ impl NodeConfig {
             auto_approve_capability_requests: false,
             tailscale: TailscaleConfig::default(),
             auto_dial_discovered_peers: true,
+            event_driven_sync: false,
+            background_sync_interval_secs: None,
         }
     }
 
-    /// Creates interactive zero-config node defaults for `gitiverse init` and first-run `gitiverse daemon` (`0.0.0.0:9418`, local Web UI `127.0.0.1:9420`, public hub `wss://mesh.exadev.io/`, LAN and Tailscale discovery enabled).
+    /// Creates interactive zero-config node defaults for `gitiverse init` and first-run `gitiverse daemon` (`0.0.0.0:9418`, local Web UI `127.0.0.1:9420`, public hub `wss://mesh.exadev.io/`, LAN and Tailscale discovery enabled, and event-driven background sync).
     #[must_use]
     pub fn interactive_defaults(data_dir: impl Into<PathBuf>) -> Self {
         let mut cfg = Self::with_data_dir(data_dir);
@@ -267,6 +273,8 @@ impl NodeConfig {
         cfg.lan_discovery.enabled = true;
         cfg.tailscale.enabled = true;
         cfg.auto_dial_discovered_peers = true;
+        cfg.event_driven_sync = true;
+        cfg.background_sync_interval_secs = Some(30);
         cfg
     }
 
@@ -540,6 +548,8 @@ mod tests {
         assert_eq!(loaded.tailscale, TailscaleConfig::default());
         assert!(!loaded.tailscale.enabled);
         assert!(loaded.auto_dial_discovered_peers);
+        assert!(!loaded.event_driven_sync);
+        assert_eq!(loaded.background_sync_interval_secs, None);
         assert_eq!(loaded.web_listen_addr, None);
         assert_eq!(loaded.upstream_hubs, vec!["127.0.0.1:9420".to_owned()]);
     }
@@ -556,6 +566,8 @@ mod tests {
         assert!(cfg.lan_discovery.enabled);
         assert!(cfg.tailscale.enabled);
         assert!(cfg.auto_dial_discovered_peers);
+        assert!(cfg.event_driven_sync);
+        assert_eq!(cfg.background_sync_interval_secs, Some(30));
 
         let hermetic = NodeConfig::with_data_dir("/tmp/gitiverse-hermetic");
         assert_eq!(hermetic.listen_addr, DEFAULT_LISTEN_ADDR);
@@ -564,6 +576,8 @@ mod tests {
         assert!(!hermetic.lan_discovery.enabled);
         assert!(!hermetic.tailscale.enabled);
         assert!(hermetic.auto_dial_discovered_peers);
+        assert!(!hermetic.event_driven_sync);
+        assert_eq!(hermetic.background_sync_interval_secs, None);
 
         let tmp = tempfile::tempdir().unwrap();
         let initialized = NodeConfig::load_or_init_interactive(tmp.path()).unwrap();

@@ -264,6 +264,30 @@ impl PeerDirectoryStore {
         self.storage.delete(&Self::key_for(actor_id)).await?;
         Ok(())
     }
+
+    /// Returns the self-certified public `IdentityKey` stored in `actor_id`'s latest verified advert, if present.
+    pub async fn identity_key_for(
+        &self,
+        actor_id: &ActorId,
+        identity: &dyn Identity,
+    ) -> Result<Option<wire_mesh_wire::identity::IdentityKey>, NodeError> {
+        let Some(rec) = self.get(actor_id).await? else {
+            return Ok(None);
+        };
+        let Some(ref hex_adv) = rec.advert_cbor_hex else {
+            return Ok(None);
+        };
+        let Ok(raw) = hex::decode(hex_adv) else {
+            return Ok(None);
+        };
+        let Ok(advert) = decode_exact::<PeerAdvert>(&raw) else {
+            return Ok(None);
+        };
+        if identity.derive_device_id(&advert.identity_key.public_key) != *actor_id.as_device_id() {
+            return Ok(None);
+        }
+        Ok(Some(advert.identity_key))
+    }
 }
 
 /// Persisted capability token metadata and encoded COSE_Sign1 payload.
@@ -427,6 +451,80 @@ impl TokenStore {
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         Ok(candidates.into_iter().next().map(|(_, _, tok)| tok))
     }
+
+    /// Finds the strongest valid delegable token held by `bearer` for `repo_id` with exact `capability` match and at least `min_hops` remaining delegations.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn find_delegable_for_repo(
+        &self,
+        repo_id: &RepoId,
+        capability: &str,
+        bearer: ActorId,
+        min_hops: u64,
+        identity: &dyn Identity,
+        clock: &dyn Clock,
+        revocations: &dyn RevocationCheck,
+    ) -> Result<Option<(CoseSign1, u64, Option<u64>)>, NodeError> {
+        let records = self.list().await?;
+        type Candidate = (
+            u8,
+            std::cmp::Reverse<u64>,
+            std::cmp::Reverse<u64>,
+            CoseSign1,
+            u64,
+            Option<u64>,
+        );
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for rec in records {
+            if rec.bearer != bearer || rec.capability != capability {
+                continue;
+            }
+            let Ok(cose) = rec.decode_cose() else {
+                continue;
+            };
+            let verdict = verify_capability_token(
+                identity,
+                clock,
+                revocations,
+                &cose,
+                Some(*bearer.as_device_id()),
+            )
+            .await;
+            let TokenVerdict::Valid {
+                claims,
+                effective_expires,
+                ..
+            } = verdict
+            else {
+                continue;
+            };
+            if !scope_matches_repo(&claims.scope, repo_id) {
+                continue;
+            }
+            if claims.capability.0 != capability {
+                continue;
+            }
+            if !claims
+                .delegations_remaining
+                .is_none_or(|rem| rem >= min_hops)
+            {
+                continue;
+            }
+            let (tier, hops_rank) = match claims.delegations_remaining {
+                None => (0u8, 0u64),
+                Some(rem) => (1u8, rem),
+            };
+            candidates.push((
+                tier,
+                std::cmp::Reverse(hops_rank),
+                std::cmp::Reverse(effective_expires),
+                cose,
+                effective_expires,
+                claims.delegations_remaining,
+            ));
+        }
+        candidates.sort_by_key(|c| (c.0, c.1, c.2));
+        Ok(candidates.into_iter().next().map(|c| (c.3, c.4, c.5)))
+    }
 }
 
 /// Persisted invitation metadata storing only `sha256(invite_code)` (never the raw secret).
@@ -442,6 +540,8 @@ pub struct InviteRecord {
     pub max_uses: u32,
     pub uses: u32,
     pub revoked: bool,
+    #[serde(default)]
+    pub delegations_remaining: Option<u64>,
     #[serde(default)]
     pub redeemed_by: Vec<ActorId>,
     #[serde(default)]
@@ -480,6 +580,7 @@ impl InviteStore {
         expires_secs: u64,
         token_ttl_secs: u64,
         max_uses: u32,
+        delegations_remaining: Option<u64>,
         parent_token_id_hex: Option<String>,
     ) -> Result<InviteRecord, NodeError> {
         if max_uses == 0 {
@@ -501,6 +602,7 @@ impl InviteStore {
             max_uses,
             uses: 0,
             revoked: false,
+            delegations_remaining: Some(delegations_remaining.unwrap_or(0)),
             redeemed_by: Vec::new(),
             parent_token_id_hex,
             issued_token_ids: Vec::new(),
@@ -710,5 +812,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found, Some(tok));
+    }
+
+    #[tokio::test]
+    async fn find_delegable_for_repo_checks_exact_verb_and_min_hops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issuer = PersistentIdentity::load_or_generate(&tmp.path().join("a")).unwrap();
+        let holder = PersistentIdentity::load_or_generate(&tmp.path().join("b")).unwrap();
+        let storage: Arc<dyn KeyValueStorage> = open_fs_storage(&tmp.path().join("b"));
+        let tokens = TokenStore::new(Arc::clone(&storage));
+        let revocations = load_revocation_store(Arc::clone(&storage), &*holder.node_identity())
+            .await
+            .unwrap();
+        let repo_id = RepoId::from_bytes([0x55; 32]);
+        let clock = SystemClock;
+
+        let leaf_tok = mint_capability_token(MintCapabilityToken {
+            identity: &*issuer.node_identity(),
+            clock: &clock,
+            token_id: vec![1u8; 16],
+            bearer: holder.device_id(),
+            capability: CapabilityVerb(CAP_WRITE.to_owned()),
+            scope: gitiverse_core::repo_scope(&repo_id),
+            expires: clock.now_unix_ms() + 60_000,
+            not_before: None,
+            delegations_remaining: Some(0),
+            parent: None,
+            conditions: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await
+        .unwrap();
+        tokens
+            .verify_and_store(&leaf_tok, &*holder.node_identity(), &clock, &*revocations)
+            .await
+            .unwrap();
+        assert!(
+            tokens
+                .find_delegable_for_repo(
+                    &repo_id,
+                    CAP_WRITE,
+                    holder.actor_id(),
+                    1,
+                    &*holder.node_identity(),
+                    &clock,
+                    &*revocations,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let del_one = mint_capability_token(MintCapabilityToken {
+            identity: &*issuer.node_identity(),
+            clock: &clock,
+            token_id: vec![2u8; 16],
+            bearer: holder.device_id(),
+            capability: CapabilityVerb(CAP_WRITE.to_owned()),
+            scope: gitiverse_core::repo_scope(&repo_id),
+            expires: clock.now_unix_ms() + 60_000,
+            not_before: None,
+            delegations_remaining: Some(1),
+            parent: None,
+            conditions: None,
+            authorised_by: None,
+            grants_capability: None,
+            requests_capability: None,
+        })
+        .await
+        .unwrap();
+        tokens
+            .verify_and_store(&del_one, &*holder.node_identity(), &clock, &*revocations)
+            .await
+            .unwrap();
+
+        let matched_one = tokens
+            .find_delegable_for_repo(
+                &repo_id,
+                CAP_WRITE,
+                holder.actor_id(),
+                1,
+                &*holder.node_identity(),
+                &clock,
+                &*revocations,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched_one.as_ref().map(|m| (&m.0, m.2)),
+            Some((&del_one, Some(1)))
+        );
+        assert!(
+            tokens
+                .find_delegable_for_repo(
+                    &repo_id,
+                    CAP_WRITE,
+                    holder.actor_id(),
+                    2,
+                    &*holder.node_identity(),
+                    &clock,
+                    &*revocations,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokens
+                .find_delegable_for_repo(
+                    &repo_id,
+                    CAP_READ,
+                    holder.actor_id(),
+                    1,
+                    &*holder.node_identity(),
+                    &clock,
+                    &*revocations,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
