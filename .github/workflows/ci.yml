@@ -16,23 +16,9 @@ jobs:
   ci:
     name: Build, Lint, and Test
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: public/gitiverse
     steps:
       - name: Check out gitiverse
         uses: actions/checkout@v4
-        with:
-          path: public/gitiverse
-
-      # Cargo path dependencies resolve ../../wire-mesh-worktrees/rust-parity from public/gitiverse.
-      - name: Check out sibling wire-mesh repository
-        uses: actions/checkout@v4
-        with:
-          repository: ExaDev/wire-mesh
-          ref: main
-          path: wire-mesh-worktrees/rust-parity
-          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -78,24 +64,10 @@ jobs:
     name: Crates Packaging Check
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: public/gitiverse
     steps:
       - name: Check out gitiverse
         uses: actions/checkout@v4
         with:
-          path: public/gitiverse
-          persist-credentials: false
-
-      # Cargo path dependencies resolve ../../wire-mesh-worktrees/rust-parity from public/gitiverse.
-      - name: Check out sibling wire-mesh repository
-        uses: actions/checkout@v4
-        with:
-          repository: ExaDev/wire-mesh
-          ref: main
-          path: wire-mesh-worktrees/rust-parity
-          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -170,85 +142,16 @@ jobs:
             -p gitiverse-cli \
             -p git-remote-gitiverse
 
-      - name: Verify crate packaging (dry-run once wire-mesh is on crates.io)
+      - name: Verify crate packaging with cargo publish --locked --dry-run
         run: |
-          set -euo pipefail
-          crates=(
-            -p gitiverse-core
-            -p gitiverse-git
-            -p gitiverse-cob
-            -p gitiverse-ci
-            -p gitiverse-node
-            -p gitiverse-cli
+          cargo publish --locked --dry-run \
+            -p gitiverse-core \
+            -p gitiverse-git \
+            -p gitiverse-cob \
+            -p gitiverse-ci \
+            -p gitiverse-node \
+            -p gitiverse-cli \
             -p git-remote-gitiverse
-          )
-
-          locked_version() {
-            awk -v pkg="$1" '
-              /^\[\[package\]\]/ { in_pkg = 1; matched = 0; next }
-              in_pkg && /^name = / {
-                val = $0; sub(/^name = "/, "", val); sub(/".*$/, "", val)
-                if (val == pkg) matched = 1
-                next
-              }
-              in_pkg && matched && /^version = / {
-                val = $0; sub(/^version = "/, "", val); sub(/".*$/, "", val)
-                print val
-                exit
-              }
-            ' Cargo.lock
-          }
-
-          crate_version_indexed() {
-            local crate="$1"
-            local version="$2"
-            local lower len shard tmp_body http_code
-            lower="$(printf '%s' "$crate" | tr '[:upper:]' '[:lower:]')"
-            len="${#lower}"
-            if [ "$len" -le 2 ]; then
-              shard="$len/$lower"
-            elif [ "$len" -eq 3 ]; then
-              shard="3/${lower:0:1}/$lower"
-            else
-              shard="${lower:0:2}/${lower:2:2}/$lower"
-            fi
-            tmp_body="$(mktemp)"
-            http_code="$(curl -sS --retry 3 --connect-timeout 15 --max-time 30 \
-              -A "gitiverse-ci (https://github.com/ExaDev/gitiverse)" \
-              -o "$tmp_body" -w '%{http_code}' "https://index.crates.io/$shard")" || {
-              rm -f "$tmp_body"
-              echo "failed to query index.crates.io for $crate" >&2
-              exit 1
-            }
-            if [ "$http_code" = "404" ]; then
-              rm -f "$tmp_body"
-              return 1
-            elif [ "$http_code" != "200" ]; then
-              rm -f "$tmp_body"
-              echo "unexpected HTTP $http_code checking index.crates.io for $crate" >&2
-              exit 1
-            fi
-            if jq -e -s --arg v "$version" 'any(.[]; .vers == $v and ((.yanked // false) | not))' "$tmp_body" >/dev/null; then
-              rm -f "$tmp_body"
-              return 0
-            fi
-            rm -f "$tmp_body"
-            return 1
-          }
-
-          wm_core_ver="$(locked_version wire-mesh-core)"
-          wm_wire_ver="$(locked_version wire-mesh-wire)"
-          test -n "$wm_core_ver"
-          test -n "$wm_wire_ver"
-
-          # `cargo publish --dry-run` builds and verifies every packaged tarball against crates.io dependencies, and generating a packaged Cargo.lock also resolves path-stripped external dependencies against the registry index.
-          # Until wire-mesh-core and wire-mesh-wire exist in index.crates.io at their locked versions, fall back to `cargo package --locked --no-verify --exclude-lockfile` so manifest metadata, workspace inheritance, and .crate archives are still verified.
-          if crate_version_indexed wire-mesh-core "$wm_core_ver" && crate_version_indexed wire-mesh-wire "$wm_wire_ver"; then
-            cargo publish --locked --dry-run "${crates[@]}"
-          else
-            echo "::notice::wire-mesh-core@$wm_core_ver and wire-mesh-wire@$wm_wire_ver are not both indexed on crates.io; verifying .crate packaging with cargo package --locked --no-verify --exclude-lockfile."
-            cargo package --locked --no-verify --exclude-lockfile "${crates[@]}"
-          fi
 
   required-checks:
     name: Required Checks
@@ -289,22 +192,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             cross_gcc: false
-    defaults:
-      run:
-        working-directory: public/gitiverse
     steps:
       - name: Check out gitiverse
         uses: actions/checkout@v4
-        with:
-          path: public/gitiverse
-
-      - name: Check out sibling wire-mesh repository
-        uses: actions/checkout@v4
-        with:
-          repository: ExaDev/wire-mesh
-          ref: main
-          path: wire-mesh-worktrees/rust-parity
-          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
 
       - name: Install Linux ARM64 cross-compiler
         if: matrix.cross_gcc
@@ -342,7 +232,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.asset }}
-          path: public/gitiverse/dist/*
+          path: dist/*
 
   release:
     name: Publish GitHub Release and Update Homebrew Tap
@@ -414,24 +304,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    defaults:
-      run:
-        working-directory: public/gitiverse
     steps:
       - name: Check out gitiverse
         uses: actions/checkout@v4
         with:
-          path: public/gitiverse
-          persist-credentials: false
-
-      # Cargo path dependencies resolve ../../wire-mesh-worktrees/rust-parity from public/gitiverse.
-      - name: Check out sibling wire-mesh repository
-        uses: actions/checkout@v4
-        with:
-          repository: ExaDev/wire-mesh
-          ref: main
-          path: wire-mesh-worktrees/rust-parity
-          token: ${{ secrets.WIRE_MESH_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Install Rust toolchain

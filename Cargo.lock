@@ -2056,6 +2056,8 @@ dependencies = [
 [[package]]
 name = "wire-mesh-core"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bf462a949f0441b05aa8744039fe05bf76c96784a6f29bbce31f46a78f46d18"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2081,6 +2083,8 @@ dependencies = [
 [[package]]
 name = "wire-mesh-wire"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee9361d8a5a5b2e92a03cc7048d6f49f00fc5eb8a9e47bb6cfa0cace2e414823"
 dependencies = [
  "minicbor",
 ]
