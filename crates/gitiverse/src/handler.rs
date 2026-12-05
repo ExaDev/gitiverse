@@ -59,6 +59,46 @@ pub fn install_handler(gitiverse_bin: &Path) -> Result<HandlerInstallResult, Nod
     install_handler_platform(gitiverse_bin)
 }
 
+/// Resolves the binary path recorded by `install-handler`, preferring a stable Homebrew symlink (`<prefix>/opt/<formula>/bin/<name>`, then `<prefix>/bin/<name>`) when `exe` resolves inside a Homebrew Cellar.
+#[must_use]
+pub fn resolve_handler_binary_path(exe: &Path) -> PathBuf {
+    let canon = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    if let Some((prefix, formula, bin_name)) = parse_homebrew_cellar_binary(&canon) {
+        let opt_candidate = prefix.join("opt").join(formula).join("bin").join(bin_name);
+        if opt_candidate.canonicalize().ok().as_deref() == Some(canon.as_path()) {
+            return opt_candidate;
+        }
+        let bin_candidate = prefix.join("bin").join(bin_name);
+        if bin_candidate.canonicalize().ok().as_deref() == Some(canon.as_path()) {
+            return bin_candidate;
+        }
+    }
+    canon
+}
+
+fn parse_homebrew_cellar_binary(
+    canon: &Path,
+) -> Option<(PathBuf, &std::ffi::OsStr, &std::ffi::OsStr)> {
+    let bin_name = canon.file_name()?;
+    let bin_dir = canon.parent()?;
+    if bin_dir.file_name()? != "bin" {
+        return None;
+    }
+    let version_dir = bin_dir.parent()?;
+    let _ = version_dir.file_name()?;
+    let formula_dir = version_dir.parent()?;
+    let formula = formula_dir.file_name()?;
+    let cellar_dir = formula_dir.parent()?;
+    if cellar_dir.file_name()? != "Cellar" {
+        return None;
+    }
+    let prefix = cellar_dir.parent()?;
+    if prefix.as_os_str().is_empty() {
+        return None;
+    }
+    Some((prefix.to_path_buf(), formula, bin_name))
+}
+
 /// Removes the OS-native `gitiverse://` custom URI scheme handler registration.
 pub fn uninstall_handler() -> Result<HandlerInstallResult, NodeError> {
     uninstall_handler_platform()
@@ -434,5 +474,43 @@ mod tests {
             linux_desktop_path(Path::new("/home/alice/.local/share")),
             PathBuf::from("/home/alice/.local/share/applications/gitiverse-handler.desktop")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_stable_homebrew_symlinks_for_cellar_binaries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        let cellar_version = root.join("Cellar/gitiverse/0.3.0");
+        let cellar_bin = cellar_version.join("bin/gitiverse");
+        std::fs::create_dir_all(cellar_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cellar_bin, b"#!/bin/sh\n").unwrap();
+
+        let opt_dir = root.join("opt");
+        std::fs::create_dir_all(&opt_dir).unwrap();
+        symlink("../Cellar/gitiverse/0.3.0", opt_dir.join("gitiverse")).unwrap();
+
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_link = bin_dir.join("gitiverse");
+        symlink("../Cellar/gitiverse/0.3.0/bin/gitiverse", &bin_link).unwrap();
+
+        // Prefers <prefix>/opt/<formula>/bin/<name> whether invoked via Cellar or prefix bin.
+        let expected_opt = root.join("opt/gitiverse/bin/gitiverse");
+        assert_eq!(resolve_handler_binary_path(&cellar_bin), expected_opt);
+        assert_eq!(resolve_handler_binary_path(&bin_link), expected_opt);
+
+        // Falls back to <prefix>/bin/<name> when opt symlink is absent.
+        std::fs::remove_file(opt_dir.join("gitiverse")).unwrap();
+        assert_eq!(resolve_handler_binary_path(&cellar_bin), bin_link);
+
+        // Non-Cellar binary resolves to its canonical path unchanged.
+        let cargo_bin = root.join("cargo/bin/gitiverse");
+        std::fs::create_dir_all(cargo_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(resolve_handler_binary_path(&cargo_bin), cargo_bin);
     }
 }
