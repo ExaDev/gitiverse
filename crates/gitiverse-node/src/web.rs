@@ -15,7 +15,8 @@ use gitiverse_cob::{
     IssueAction, IssueState, IssueStatus, OpId, PatchAction, PatchState, VerdictKind,
 };
 use gitiverse_core::{
-    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, MergePolicy, RepoId, RepoVisibility,
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, InvitePayload, MergePolicy, RepoId,
+    RepoVisibility,
 };
 use gitiverse_git::{GitError, GitStore, Oid};
 use serde::{Deserialize, Serialize};
@@ -27,9 +28,9 @@ use tokio::task::JoinHandle;
 use wire_mesh_core::domain::tokens::{TokenVerdict, verify_capability_token};
 
 use crate::error::NodeError;
-use crate::identity::{PeerRecord, StoredTokenRecord};
+use crate::identity::{InviteRecord, PeerRecord, StoredTokenRecord};
 use crate::repo_store::EffectiveRepoState;
-use crate::sync::NodeRuntime;
+use crate::sync::{InviteCreateResult, InviteRedeemResult, NodeRuntime};
 
 const INDEX_HTML: &str = include_str!("web_assets/index.html");
 const MAX_BLOB_BYTES: usize = 512 * 1024;
@@ -71,6 +72,10 @@ fn build_router(runtime: Arc<NodeRuntime>) -> Router {
         .route("/api/tokens", get(api_tokens))
         .route("/api/tokens/grant", post(api_tokens_grant))
         .route("/api/tokens/revoke", post(api_tokens_revoke))
+        .route("/api/invites", get(api_invites).post(api_invites_create))
+        .route("/api/invites/inspect", post(api_invites_inspect))
+        .route("/api/invites/redeem", post(api_invites_redeem))
+        .route("/api/invites/revoke", post(api_invites_revoke))
         .route("/api/repos", get(api_repos_list).post(api_repos_create))
         .route("/api/repos/{repo_id}", get(api_repo_info))
         .route("/api/repos/{repo_id}/sync", post(api_repo_sync))
@@ -697,6 +702,134 @@ async fn api_tokens_revoke(
         revoked: true,
         token_id_hex: trimmed.to_owned(),
     }))
+}
+
+#[derive(Debug, Serialize)]
+struct InvitesResponse {
+    invites: Vec<InviteRecord>,
+}
+
+async fn api_invites(
+    State(runtime): State<Arc<NodeRuntime>>,
+) -> Result<Json<InvitesResponse>, WebError> {
+    let invites = runtime.invites.list().await?;
+    Ok(Json(InvitesResponse { invites }))
+}
+
+fn default_invite_capability() -> String {
+    "read".to_owned()
+}
+
+fn default_invite_max_uses() -> u32 {
+    1
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInviteRequest {
+    repo_id: String,
+    #[serde(default = "default_invite_capability")]
+    capability: String,
+    #[serde(default = "default_token_expires_secs")]
+    expires_secs: u64,
+    #[serde(default = "default_invite_max_uses")]
+    max_uses: u32,
+    #[serde(default = "default_true_bool")]
+    offline_mailbox: bool,
+    #[serde(default)]
+    https_launcher_base: Option<String>,
+}
+
+async fn api_invites_create(
+    State(runtime): State<Arc<NodeRuntime>>,
+    Json(req): Json<CreateInviteRequest>,
+) -> Result<(StatusCode, Json<InviteCreateResult>), WebError> {
+    let repo_id = parse_repo_id(&req.repo_id)?;
+    let capability = parse_capability_verb(&req.capability)?;
+    if !matches!(capability, CAP_READ | CAP_WRITE | CAP_MAINTAIN) {
+        return Err(WebError::bad_request(
+            "invite capability must be read, write, or maintain",
+        ));
+    }
+    if req.expires_secs == 0 {
+        return Err(WebError::bad_request("expires_secs must be positive"));
+    }
+    if req.max_uses == 0 {
+        return Err(WebError::bad_request("max_uses must be at least 1"));
+    }
+    let created = runtime
+        .create_invite(
+            repo_id,
+            capability,
+            req.expires_secs,
+            req.max_uses,
+            req.offline_mailbox,
+            req.https_launcher_base.as_deref(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteLinkRequest {
+    link: String,
+}
+
+#[derive(Debug, Serialize)]
+struct InspectInviteResponse {
+    repo_id: RepoId,
+    peer_actor: ActorId,
+    invite_id_hex: String,
+    repo_name: Option<String>,
+    capability: Option<String>,
+    direct_addr: Option<String>,
+    hub_url: Option<String>,
+}
+
+async fn api_invites_inspect(
+    Json(req): Json<InviteLinkRequest>,
+) -> Result<Json<InspectInviteResponse>, WebError> {
+    let payload = InvitePayload::parse_any_link(&req.link)
+        .map_err(|e| WebError::bad_request(format!("invalid invite link: {e}")))?;
+    Ok(Json(InspectInviteResponse {
+        repo_id: payload.repo_id,
+        peer_actor: payload.peer_actor,
+        invite_id_hex: payload.invite_id_hex(),
+        repo_name: payload.repo_name,
+        capability: payload.capability,
+        direct_addr: payload.direct_addr,
+        hub_url: payload.hub_url,
+    }))
+}
+
+async fn api_invites_redeem(
+    State(runtime): State<Arc<NodeRuntime>>,
+    Json(req): Json<InviteLinkRequest>,
+) -> Result<Json<InviteRedeemResult>, WebError> {
+    let payload = InvitePayload::parse_any_link(&req.link)
+        .map_err(|e| WebError::bad_request(format!("invalid invite link: {e}")))?;
+    let redeemed = runtime.redeem_invite(&payload).await?;
+    Ok(Json(redeemed))
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeInviteRequest {
+    invite_id_hex: String,
+}
+
+async fn api_invites_revoke(
+    State(runtime): State<Arc<NodeRuntime>>,
+    Json(req): Json<RevokeInviteRequest>,
+) -> Result<Json<InviteRecord>, WebError> {
+    let trimmed = req.invite_id_hex.trim();
+    if trimmed.is_empty() {
+        return Err(WebError::bad_request("invite_id_hex must not be empty"));
+    }
+    let rec = runtime.revoke_invite(trimmed).await?;
+    Ok(Json(rec))
 }
 
 #[derive(Debug, Serialize)]
