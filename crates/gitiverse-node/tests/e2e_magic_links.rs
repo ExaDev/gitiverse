@@ -217,7 +217,7 @@ async fn e2e_live_single_use_invite_redemption_and_targeted_sync() {
 
     let invite = author
         .runtime
-        .create_invite(repo_id, CAP_READ, 3_600, 1, false, None)
+        .create_invite(repo_id, CAP_READ, 3_600, 1, None, false, None)
         .await
         .unwrap();
     let parsed = InvitePayload::parse_any_link(&invite.uri).unwrap();
@@ -398,14 +398,14 @@ async fn e2e_offline_encrypted_mailbox_invite_redemption_and_revocation() {
 
     let valid_invite = author
         .runtime
-        .create_invite(repo_id, CAP_READ, 3_600, 1, true, None)
+        .create_invite(repo_id, CAP_READ, 3_600, 1, None, true, None)
         .await
         .unwrap();
     assert!(valid_invite.record.parent_token_id_hex.is_some());
 
     let revoked_invite = author
         .runtime
-        .create_invite(repo_id, CAP_READ, 3_600, 1, true, None)
+        .create_invite(repo_id, CAP_READ, 3_600, 1, None, true, None)
         .await
         .unwrap();
     let _ = author
