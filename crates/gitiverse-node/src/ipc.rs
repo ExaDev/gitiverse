@@ -127,6 +127,8 @@ pub enum IpcRequest {
         capability: String,
         expires_secs: u64,
         max_uses: u32,
+        #[serde(default)]
+        delegations_remaining: Option<u64>,
         offline_mailbox: bool,
         #[serde(default)]
         https_launcher_base: Option<String>,
@@ -584,6 +586,7 @@ pub async fn execute_ipc_request(
                 .repos
                 .apply_governance_action(&repo_id, GovernanceAction::SetVisibility(visibility))
                 .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
             Ok(IpcPayload::Repo(st))
         }
         IpcRequest::RepoAddMaintainer {
@@ -594,6 +597,7 @@ pub async fn execute_ipc_request(
                 .repos
                 .apply_governance_action(&repo_id, GovernanceAction::AddMaintainer(maintainer))
                 .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
             Ok(IpcPayload::Repo(st))
         }
         IpcRequest::RepoRemoveMaintainer {
@@ -604,6 +608,7 @@ pub async fn execute_ipc_request(
                 .repos
                 .apply_governance_action(&repo_id, GovernanceAction::RemoveMaintainer(maintainer))
                 .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
             Ok(IpcPayload::Repo(st))
         }
         IpcRequest::RepoSync {
@@ -638,7 +643,7 @@ pub async fn execute_ipc_request(
             let refs = if include_cobs {
                 runtime.repos.list_refs(&repo_id, None).await?
             } else {
-                runtime.repos.list_git_branch_and_tag_refs(&repo_id).await?
+                runtime.repos.list_git_remote_refs(&repo_id).await?
             };
             Ok(IpcPayload::Refs {
                 refs,
@@ -702,19 +707,27 @@ pub async fn execute_ipc_request(
                 .await
                 .map(|st| st.authorities().contains(&runtime.actor_id()))
                 .unwrap_or(false);
+            let writer_token_bytes = if is_local_authority {
+                None
+            } else {
+                runtime
+                    .find_token_for(&repo_id, RepoAction::Write, None)
+                    .await?
+                    .map(|tok| to_vec(&tok))
+            };
+            let wire_updates: Vec<RefUpdate> = updates
+                .iter()
+                .map(|u| RefUpdate {
+                    name: u.name.clone(),
+                    old_oid: u.old_oid.clone(),
+                    new_oid: u.new_oid.clone(),
+                })
+                .collect();
 
             if let Some(target_peer) = peer {
                 let route = runtime.resolve_route(&target_peer).await.ok_or_else(|| {
                     NodeError::NotFound(format!("peer {target_peer} is not connected"))
                 })?;
-                let wire_updates: Vec<RefUpdate> = updates
-                    .iter()
-                    .map(|u| RefUpdate {
-                        name: u.name.clone(),
-                        old_oid: u.old_oid.clone(),
-                        new_oid: u.new_oid.clone(),
-                    })
-                    .collect();
                 let mut target_refs = runtime
                     .repos
                     .list_git_branch_and_tag_refs(&repo_id)
@@ -730,18 +743,27 @@ pub async fn execute_ipc_request(
                         }
                     }
                 }
-                let seq = runtime
+                let own_prev_seq = runtime
+                    .repos
+                    .load_signed_refs_for(&repo_id, &runtime.actor_id())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(0, |s| s.seq);
+                let latest_seq = runtime
                     .repos
                     .latest_signed_refs(&repo_id)
                     .await
                     .ok()
                     .flatten()
-                    .map_or(1, |s| s.seq + 1);
-                let signed = SignedRefMap::sign(
+                    .map_or(0, |s| s.seq);
+                let seq = own_prev_seq.max(latest_seq) + 1;
+                let signed = SignedRefMap::sign_with_token(
                     repo_id,
                     target_refs,
                     seq,
                     runtime.clock.now_unix_ms(),
+                    writer_token_bytes,
                     &*runtime.identity.node_identity(),
                 )
                 .await?;
@@ -762,12 +784,23 @@ pub async fn execute_ipc_request(
             } else if is_local_authority || runtime.repos.effective_state(&repo_id).await.is_ok() {
                 let (accepted_refs, signed) = runtime
                     .repos
-                    .push_local(&repo_id, &pack_bytes, &specs)
+                    .push_local_with_token(&repo_id, &pack_bytes, &specs, writer_token_bytes)
                     .await?;
-                if !runtime.hub_sessions.read().await.is_empty()
-                    && let Ok(st) = runtime.repos.effective_state(&repo_id).await
-                    && st.visibility == RepoVisibility::Public
-                {
+                for target_peer in runtime.collect_repo_peer_targets(&repo_id).await {
+                    if let Some(route) = runtime.resolve_route(&target_peer).await {
+                        let _ = runtime
+                            .push_remote_pack(
+                                &route,
+                                repo_id,
+                                pack_bytes.clone(),
+                                wire_updates.clone(),
+                                Some(signed.clone()),
+                                None,
+                            )
+                            .await;
+                    }
+                }
+                if !runtime.hub_sessions.read().await.is_empty() {
                     let _ = runtime.publish_repo_to_mailboxes(&repo_id).await;
                 }
                 Ok(IpcPayload::PushResult {
@@ -870,6 +903,16 @@ pub async fn execute_ipc_request(
                             root_issuer: None,
                             expires: None,
                         }),
+                        gitiverse_core::AccessGrant::Authority { actor } => {
+                            Ok(IpcPayload::TokenVerified {
+                                valid: true,
+                                reason: None,
+                                capability: Some("authority".to_owned()),
+                                bearer: Some(actor),
+                                root_issuer: Some(actor),
+                                expires: None,
+                            })
+                        }
                         gitiverse_core::AccessGrant::Capability {
                             capability,
                             bearer,
@@ -934,6 +977,7 @@ pub async fn execute_ipc_request(
             capability,
             expires_secs,
             max_uses,
+            delegations_remaining,
             offline_mailbox,
             https_launcher_base,
         } => Ok(IpcPayload::InviteCreated(
@@ -943,6 +987,7 @@ pub async fn execute_ipc_request(
                     &capability,
                     expires_secs,
                     max_uses,
+                    delegations_remaining,
                     offline_mailbox,
                     https_launcher_base.as_deref(),
                 )
@@ -964,12 +1009,14 @@ pub async fn execute_ipc_request(
             title,
             body,
             labels,
-        } => Ok(IpcPayload::Issue(
-            runtime
+        } => {
+            let issue = runtime
                 .repos
                 .open_issue(&repo_id, title, body, labels)
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Issue(issue))
+        }
         IpcRequest::IssueList { repo_id } => Ok(IpcPayload::Issues(
             runtime.repos.list_issues(&repo_id).await?,
         )),
@@ -980,22 +1027,26 @@ pub async fn execute_ipc_request(
             repo_id,
             issue_id,
             body,
-        } => Ok(IpcPayload::Issue(
-            runtime
+        } => {
+            let issue = runtime
                 .repos
                 .mutate_issue(&repo_id, &issue_id, IssueAction::Comment { body })
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Issue(issue))
+        }
         IpcRequest::IssueSetState {
             repo_id,
             issue_id,
             status,
-        } => Ok(IpcPayload::Issue(
-            runtime
+        } => {
+            let issue = runtime
                 .repos
                 .set_issue_status(&repo_id, &issue_id, status)
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Issue(issue))
+        }
         IpcRequest::IssueLabel {
             repo_id,
             issue_id,
@@ -1014,6 +1065,7 @@ pub async fn execute_ipc_request(
                     .mutate_issue(&repo_id, &issue_id, IssueAction::RemoveLabel(label))
                     .await?;
             }
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
             Ok(IpcPayload::Issue(
                 runtime.repos.show_issue(&repo_id, &issue_id).await?,
             ))
@@ -1025,8 +1077,8 @@ pub async fn execute_ipc_request(
             base_ref,
             base_commit,
             head_commit,
-        } => Ok(IpcPayload::Pr(
-            runtime
+        } => {
+            let pr = runtime
                 .repos
                 .propose_pr(
                     &repo_id,
@@ -1036,8 +1088,10 @@ pub async fn execute_ipc_request(
                     base_commit,
                     head_commit,
                 )
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Pr(pr))
+        }
         IpcRequest::PrList { repo_id } => {
             Ok(IpcPayload::Prs(runtime.repos.list_prs(&repo_id).await?))
         }
@@ -1051,8 +1105,8 @@ pub async fn execute_ipc_request(
             line,
             commit,
             body,
-        } => Ok(IpcPayload::Pr(
-            runtime
+        } => {
+            let pr = runtime
                 .repos
                 .mutate_pr(
                     &repo_id,
@@ -1064,8 +1118,10 @@ pub async fn execute_ipc_request(
                         body,
                     },
                 )
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Pr(pr))
+        }
         IpcRequest::PrReview {
             repo_id,
             pr_id,
@@ -1077,33 +1133,35 @@ pub async fn execute_ipc_request(
                 Some(c) => c,
                 None => runtime.repos.show_pr(&repo_id, &pr_id).await?.head_commit,
             };
-            Ok(IpcPayload::Pr(
-                runtime
-                    .repos
-                    .mutate_pr(
-                        &repo_id,
-                        &pr_id,
-                        PatchAction::ReviewVerdict {
-                            verdict,
-                            commit: commit_oid,
-                            body,
-                        },
-                    )
-                    .await?,
-            ))
+            let pr = runtime
+                .repos
+                .mutate_pr(
+                    &repo_id,
+                    &pr_id,
+                    PatchAction::ReviewVerdict {
+                        verdict,
+                        commit: commit_oid,
+                        body,
+                    },
+                )
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Pr(pr))
         }
         IpcRequest::PrMerge { repo_id, pr_id } => {
             let ci_cfg = runtime.config.read().await.ci.clone();
-            Ok(IpcPayload::Pr(
-                runtime.repos.merge_pr(&repo_id, &pr_id, &ci_cfg).await?,
-            ))
+            let pr = runtime.repos.merge_pr(&repo_id, &pr_id, &ci_cfg).await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Pr(pr))
         }
-        IpcRequest::PrClose { repo_id, pr_id } => Ok(IpcPayload::Pr(
-            runtime
+        IpcRequest::PrClose { repo_id, pr_id } => {
+            let pr = runtime
                 .repos
                 .mutate_pr(&repo_id, &pr_id, PatchAction::Close)
-                .await?,
-        )),
+                .await?;
+            maybe_publish_private_mailbox(runtime, &repo_id).await;
+            Ok(IpcPayload::Pr(pr))
+        }
         IpcRequest::ChecksRun {
             repo_id,
             commit_oid,
@@ -1172,6 +1230,15 @@ pub async fn execute_ipc_request(
 /// Ensures local `repo_id` scope is unused warning-free if needed.
 pub fn default_repo_scope(repo_id: &RepoId) -> wire_mesh_wire::tokens::CapabilityScope {
     repo_scope(repo_id)
+}
+
+async fn maybe_publish_private_mailbox(runtime: &Arc<NodeRuntime>, repo_id: &RepoId) {
+    if !runtime.hub_sessions.read().await.is_empty()
+        && let Ok(st) = runtime.repos.effective_state(repo_id).await
+        && st.visibility == RepoVisibility::Private
+    {
+        let _ = runtime.publish_private_update_to_mailboxes(repo_id).await;
+    }
 }
 
 fn parse_repo_action(raw: &str) -> Result<RepoAction, NodeError> {
