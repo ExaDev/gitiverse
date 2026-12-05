@@ -13,7 +13,8 @@ use gitiverse_cob::{
     OpId, PatchAction, PatchState, PatchStatus, load_dag_from_git, save_dag_to_git,
 };
 use gitiverse_core::{
-    ActorId, MergePolicy, RepoId, RepoManifest, RepoVisibility, SignedRefMap, SignedRefTracker,
+    AccessContext, AccessDecision, ActorId, MergePolicy, RepoAction, RepoId, RepoManifest,
+    RepoVisibility, SignedRefMap, SignedRefTracker, evaluate_access,
 };
 use gitiverse_git::{
     CliGitStore, GitError, GitObjectKind, GitStore, MergeCheckResult, Oid, RefUpdateSpec,
@@ -22,8 +23,11 @@ use gitiverse_git::{
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use wire_mesh_core::domain::revocation::RevocationCheck;
 use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
 use wire_mesh_wire::decode_exact;
+use wire_mesh_wire::identity::IdentityKey;
+use wire_mesh_wire::tokens::CoseSign1;
 
 use crate::config::CiConfig;
 use crate::error::NodeError;
@@ -435,7 +439,7 @@ impl RepoStore {
             .collect())
     }
 
-    /// Returns only standard Git branch and tag refs (`refs/heads/*`, `refs/tags/*`) for `SignedRefMap` and `gitremote-helpers`.
+    /// Returns standard Git branch and tag refs (`refs/heads/*`, `refs/tags/*`) for `SignedRefMap` signing and pack snapshots.
     pub async fn list_git_branch_and_tag_refs(
         &self,
         repo_id: &RepoId,
@@ -447,38 +451,99 @@ impl RepoStore {
             .collect())
     }
 
-    /// Returns the newest accepted [`SignedRefMap`] for `repo_id` (by highest `seq`), if any.
+    /// Returns client-facing Git refs including converged diverged collaborator branches (`refs/heads/*`, `refs/tags/*`, `refs/peers/*`) without affecting `SignedRefMap`.
+    pub async fn list_git_remote_refs(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<BTreeMap<String, String>, NodeError> {
+        let all = self.list_refs(repo_id, None).await?;
+        Ok(all
+            .into_iter()
+            .filter(|(name, _)| {
+                name.starts_with("refs/heads/")
+                    || name.starts_with("refs/tags/")
+                    || name.starts_with("refs/peers/")
+            })
+            .collect())
+    }
+
+    /// Returns the best matching accepted [`SignedRefMap`] for `repo_id`, preferring snapshots that match current local `refs/heads/*` and `refs/tags/*`, then local signer snapshots, then highest `(seq, timestamp)`.
     pub async fn latest_signed_refs(
         &self,
         repo_id: &RepoId,
     ) -> Result<Option<SignedRefMap>, NodeError> {
+        let current_refs = self
+            .list_git_branch_and_tag_refs(repo_id)
+            .await
+            .unwrap_or_default();
+        let own_device = *self.identity.device_id();
+        type Rank = (bool, usize, bool, u64, u64);
         let prefix = format!("repos/{}/sigrefs/", repo_id.to_hex());
         let keys = self.storage.keys(&prefix).await?;
-        let mut best: Option<SignedRefMap> = None;
+        let mut best: Option<(Rank, SignedRefMap)> = None;
         for key in keys {
             if let Some(raw) = self.storage.get(&key).await? {
                 let map: SignedRefMap = decode_exact(&raw)?;
-                if best.as_ref().is_none_or(|b| map.seq > b.seq) {
-                    best = Some(map);
+                let exact_match = map.refs == current_refs;
+                let overlap = map
+                    .refs
+                    .iter()
+                    .filter(|(k, v)| current_refs.get(*k) == Some(*v))
+                    .count();
+                let is_own = map.signer == own_device;
+                let rank = (exact_match, overlap, is_own, map.seq, map.timestamp);
+                if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                    best = Some((rank, map));
                 }
             }
         }
-        Ok(best)
+        Ok(best.map(|(_, map)| map))
+    }
+
+    /// Returns the accepted [`SignedRefMap`] previously stored for `(repo_id, signer)`, if any.
+    pub async fn load_signed_refs_for(
+        &self,
+        repo_id: &RepoId,
+        signer: &ActorId,
+    ) -> Result<Option<SignedRefMap>, NodeError> {
+        let Some(raw) = self
+            .storage
+            .get(&Self::sigref_key(repo_id, &signer.to_hex()))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_exact(&raw)?))
     }
 
     /// Signs and persists a fresh [`SignedRefMap`] snapshot for `repo_id` reflecting current `refs/heads/*` and `refs/tags/*`.
     pub async fn sign_current_refs(&self, repo_id: &RepoId) -> Result<SignedRefMap, NodeError> {
+        self.sign_current_refs_with_token(repo_id, None).await
+    }
+
+    /// Signs and persists a fresh [`SignedRefMap`] snapshot for `repo_id`, optionally attaching an encoded COSE `writer_token`.
+    pub async fn sign_current_refs_with_token(
+        &self,
+        repo_id: &RepoId,
+        writer_token: Option<Vec<u8>>,
+    ) -> Result<SignedRefMap, NodeError> {
         let refs = self.list_git_branch_and_tag_refs(repo_id).await?;
         let own_device = *self.identity.device_id();
+        let highest_repo_seq = self.latest_signed_refs(repo_id).await?.map_or(0, |s| s.seq);
         let next_seq = {
             let tracker = self.tracker.read().await;
-            tracker.last_seq(repo_id, &own_device).unwrap_or(0) + 1
+            tracker
+                .last_seq(repo_id, &own_device)
+                .unwrap_or(0)
+                .max(highest_repo_seq)
+                + 1
         };
-        let signed = SignedRefMap::sign(
+        let signed = SignedRefMap::sign_with_token(
             *repo_id,
             refs,
             next_seq,
             self.clock.now_unix_ms(),
+            writer_token,
             &*self.identity,
         )
         .await?;
@@ -570,30 +635,64 @@ impl RepoStore {
         pack_bytes: &[u8],
         updates: &[RefUpdateSpec],
     ) -> Result<(Vec<String>, SignedRefMap), NodeError> {
+        self.push_local_with_token(repo_id, pack_bytes, updates, None)
+            .await
+    }
+
+    /// Ingests a local push and attaches an optional COSE `writer_token` to the newly signed ref snapshot.
+    pub async fn push_local_with_token(
+        &self,
+        repo_id: &RepoId,
+        pack_bytes: &[u8],
+        updates: &[RefUpdateSpec],
+        writer_token: Option<Vec<u8>>,
+    ) -> Result<(Vec<String>, SignedRefMap), NodeError> {
         let _guard = self.ref_lock.lock().await;
         let _ = self.effective_state(repo_id).await?;
         let git_dir = self.git_dir(repo_id);
         let updated = quarantine_ingest(&git_dir, pack_bytes, updates).await?;
-        let signed = self.sign_current_refs(repo_id).await?;
+        let signed = self
+            .sign_current_refs_with_token(repo_id, writer_token)
+            .await?;
         Ok((updated, signed))
     }
 
-    /// Replays a replicated pack + `SignedRefMap` (from peer sync or `HubMailbox`) idempotently into the local bare repo.
+    /// Replays a replicated pack + `SignedRefMap` (from peer sync or `HubMailbox`) non-destructively into the local bare repo.
     pub async fn apply_replicated_refs(
         &self,
         repo_id: &RepoId,
         pack_bytes: &[u8],
         signed_refs: SignedRefMap,
+        revocations: &dyn RevocationCheck,
     ) -> Result<bool, NodeError> {
         let _guard = self.ref_lock.lock().await;
         let state = self.effective_state(repo_id).await?;
         signed_refs.verify(&*self.identity, Some(repo_id)).await?;
 
         let signer_actor = ActorId(signed_refs.signer);
-        if !state.authorities().contains(&signer_actor) {
-            return Err(NodeError::AccessDenied(format!(
-                "signed-refs signer {signer_actor} is not an authority for {repo_id}"
-            )));
+        let authorities = state.authorities();
+        if !authorities.contains(&signer_actor) {
+            let Some(ref raw_tok) = signed_refs.writer_token else {
+                return Err(NodeError::AccessDenied(format!(
+                    "signed-refs signer {signer_actor} is not an authority or authorised writer for {repo_id}"
+                )));
+            };
+            let tok: CoseSign1 = decode_exact(raw_tok)?;
+            let ctx = AccessContext {
+                repo_id: *repo_id,
+                visibility: state.visibility,
+                authorities: &authorities,
+                identity: &*self.identity,
+                clock: &*self.clock,
+                revocations,
+            };
+            if let AccessDecision::Deny(denial) =
+                evaluate_access(&ctx, RepoAction::Write, Some(signer_actor), Some(&tok)).await
+            {
+                return Err(NodeError::AccessDenied(format!(
+                    "signed-refs writer_token denied for {signer_actor} on {repo_id}: {denial:?}"
+                )));
+            }
         }
 
         let last_seq = {
@@ -619,6 +718,18 @@ impl RepoStore {
             return Ok(false);
         }
 
+        let prev_signer_refs = self
+            .load_signed_refs_for(repo_id, &signer_actor)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.refs);
+
+        let git_dir = self.git_dir(repo_id);
+        if !pack_bytes.is_empty() {
+            let _ = quarantine_ingest(&git_dir, pack_bytes, &[]).await?;
+        }
+
         let store = self.git_store(repo_id);
         let current_refs = store.list_refs(None).await?;
         let mut updates = Vec::new();
@@ -627,18 +738,55 @@ impl RepoStore {
                 continue;
             }
             let new_oid = Oid::parse(new_oid_str)?;
-            let expected_old = current_refs.get(name).cloned();
-            if expected_old.as_ref() != Some(&new_oid) {
-                updates.push(RefUpdateSpec {
-                    ref_name: name.clone(),
-                    expected_old_oid: expected_old,
-                    new_oid: Some(new_oid),
-                });
+            match current_refs.get(name) {
+                None => {
+                    updates.push(RefUpdateSpec {
+                        ref_name: name.clone(),
+                        expected_old_oid: None,
+                        new_oid: Some(new_oid),
+                    });
+                }
+                Some(old_oid) if old_oid == &new_oid => {}
+                Some(old_oid) if name.starts_with("refs/heads/") => {
+                    if is_ancestor(&git_dir, old_oid, &new_oid)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        updates.push(RefUpdateSpec {
+                            ref_name: name.clone(),
+                            expected_old_oid: Some(old_oid.clone()),
+                            new_oid: Some(new_oid),
+                        });
+                    } else if is_ancestor(&git_dir, &new_oid, old_oid)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        // Local tip is already ahead of this peer's snapshot; keep local branch intact.
+                    } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+                        let peer_ref =
+                            format!("refs/peers/{}/heads/{branch}", signer_actor.to_hex());
+                        let expected_old_oid = current_refs.get(&peer_ref).cloned();
+                        if expected_old_oid.as_ref() != Some(&new_oid) {
+                            updates.push(RefUpdateSpec {
+                                ref_name: peer_ref,
+                                expected_old_oid,
+                                new_oid: Some(new_oid),
+                            });
+                        }
+                    }
+                }
+                Some(_) => {
+                    // Never silently overwrite existing tags from another signer.
+                }
             }
         }
         for (existing_name, existing_oid) in &current_refs {
             if (existing_name.starts_with("refs/heads/") || existing_name.starts_with("refs/tags/"))
                 && !signed_refs.refs.contains_key(existing_name)
+                && prev_signer_refs
+                    .as_ref()
+                    .and_then(|m| m.get(existing_name))
+                    .is_some_and(|prev_oid| prev_oid == existing_oid.as_str())
             {
                 updates.push(RefUpdateSpec {
                     ref_name: existing_name.clone(),
@@ -648,7 +796,6 @@ impl RepoStore {
             }
         }
 
-        quarantine_ingest(&self.git_dir(repo_id), pack_bytes, &updates).await?;
         let bytes = wire_mesh_wire::to_vec(&signed_refs);
         {
             let mut tracker = self.tracker.write().await;
@@ -659,6 +806,10 @@ impl RepoStore {
         self.storage
             .set(&Self::sigref_key(repo_id, &signer_actor.to_hex()), bytes)
             .await?;
+
+        if !updates.is_empty() {
+            quarantine_ingest(&git_dir, &[], &updates).await?;
+        }
         Ok(true)
     }
 
@@ -1252,6 +1403,58 @@ impl RepoStore {
             .collect())
     }
 
+    async fn collect_cob_author_keys(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<BTreeMap<ActorId, IdentityKey>, NodeError> {
+        let mut out = BTreeMap::new();
+        if !self.git_dir(repo_id).exists() {
+            return Ok(out);
+        }
+        let store = self.git_store(repo_id);
+        collect_kind_author_keys::<GovernanceAction>(
+            &store,
+            gitiverse_cob::governance::GOVERNANCE_KIND,
+            &*self.identity,
+            repo_id,
+            &mut out,
+        )
+        .await;
+        collect_kind_author_keys::<IssueAction>(
+            &store,
+            gitiverse_cob::issue::ISSUE_KIND,
+            &*self.identity,
+            repo_id,
+            &mut out,
+        )
+        .await;
+        collect_kind_author_keys::<PatchAction>(
+            &store,
+            gitiverse_cob::patch::PATCH_KIND,
+            &*self.identity,
+            repo_id,
+            &mut out,
+        )
+        .await;
+        Ok(out)
+    }
+
+    /// Returns verified unique COB operation authors across `governance`, `issue`, and `patch` DAGs for `repo_id`.
+    pub async fn list_cob_authors(&self, repo_id: &RepoId) -> Result<Vec<ActorId>, NodeError> {
+        let keys = self.collect_cob_author_keys(repo_id).await?;
+        Ok(keys.into_keys().collect())
+    }
+
+    /// Returns the verified public `IdentityKey` for `actor` from any COB operation authored in `repo_id`.
+    pub async fn find_cob_author_key(
+        &self,
+        repo_id: &RepoId,
+        actor: &ActorId,
+    ) -> Result<Option<IdentityKey>, NodeError> {
+        let keys = self.collect_cob_author_keys(repo_id).await?;
+        Ok(keys.get(actor).cloned())
+    }
+
     /// Verifies and merges incoming COB operations (`ops_bytes`) into local DAG(s) for `(repo_id, kind)`.
     pub async fn merge_cob_ops(
         &self,
@@ -1616,6 +1819,34 @@ where
         }
     }
     Ok(all_tips)
+}
+
+async fn collect_kind_author_keys<T>(
+    store: &CliGitStore,
+    kind: &str,
+    identity: &dyn Identity,
+    repo_id: &RepoId,
+    out: &mut BTreeMap<ActorId, IdentityKey>,
+) where
+    T: Serialize + for<'de> Deserialize<'de>,
+{
+    let prefix = format!("refs/cobs/{kind}/");
+    let Ok(refs) = store.list_refs(Some(&prefix)).await else {
+        return;
+    };
+    for ref_name in refs.keys() {
+        let Some(obj_id) = ref_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Ok(Some((_, dag))) =
+            load_dag_from_git::<T>(store, kind, obj_id, identity, Some(repo_id)).await
+        {
+            for op in dag.ops().values() {
+                out.entry(op.author)
+                    .or_insert_with(|| op.author_key.clone());
+            }
+        }
+    }
 }
 
 async fn create_merge_commit_in_bare(

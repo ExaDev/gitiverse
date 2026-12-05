@@ -31,8 +31,8 @@ pub use ipc::{
 pub use repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 pub use sync::{
     InviteCreateResult, InviteRedeemResult, MailboxEntry, ManagedHubSession, ManagedPeerSession,
-    NodeRuntime, PeerRoute, extract_dialable_advert_addresses, filter_hub_advert_addresses,
-    filter_unspecified_addresses, parse_peer_address,
+    NodeRuntime, PeerRoute, WrappedRecipientKey, extract_dialable_advert_addresses,
+    filter_hub_advert_addresses, filter_unspecified_addresses, parse_peer_address,
 };
 pub use tailscale::{
     CliTailscaleProvider, TailscalePeer, TailscaleProvider, TailscaleSnapshot,
