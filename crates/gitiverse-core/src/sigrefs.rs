@@ -73,6 +73,8 @@ pub struct SignedRefMap {
     pub signer_key: IdentityKey,
     #[serde(with = "crate::ids::serde_hex_bytes")]
     pub signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_token: Option<Vec<u8>>,
 }
 
 /// Canonical alias matching the protocol terminology.
@@ -85,6 +87,18 @@ impl SignedRefMap {
         refs: BTreeMap<String, String>,
         seq: u64,
         timestamp: u64,
+        identity: &dyn Identity,
+    ) -> Result<Self, SigRefsError> {
+        Self::sign_with_token(repo_id, refs, seq, timestamp, None, identity).await
+    }
+
+    /// Signs a new ref snapshot under `identity` for `repo_id`, optionally embedding an encoded COSE capability token (`writer_token`) so non-authority collaborators' refs verify offline.
+    pub async fn sign_with_token(
+        repo_id: RepoId,
+        refs: BTreeMap<String, String>,
+        seq: u64,
+        timestamp: u64,
+        writer_token: Option<Vec<u8>>,
         identity: &dyn Identity,
     ) -> Result<Self, SigRefsError> {
         for (name, oid) in &refs {
@@ -100,6 +114,7 @@ impl SignedRefMap {
             signer,
             signer_key,
             signature: Vec::new(),
+            writer_token,
         };
         map.signature = identity.sign(&map.canonical_signing_bytes()).await?;
         Ok(map)
@@ -127,6 +142,9 @@ impl SignedRefMap {
         builder.push("timestamp", &self.timestamp);
         builder.push("signer", &self.signer);
         builder.push("signer-key", &self.signer_key);
+        if let Some(tok) = &self.writer_token {
+            builder.push_bytes("writer-token", tok);
+        }
         let mut buf = Vec::new();
         let mut enc = Encoder::new(&mut buf);
         let _ = builder.write(&mut enc);
@@ -200,6 +218,9 @@ impl Encode<()> for SignedRefMap {
         builder.push("signer", &self.signer);
         builder.push("signer-key", &self.signer_key);
         builder.push_bytes("signature", &self.signature);
+        if let Some(tok) = &self.writer_token {
+            builder.push_bytes("writer-token", tok);
+        }
         builder.write(e)
     }
 }
@@ -223,6 +244,7 @@ impl SignedRefMap {
         let mut signer: Option<DeviceId> = None;
         let mut signer_key: Option<IdentityKey> = None;
         let mut signature: Option<Vec<u8>> = None;
+        let mut writer_token: Option<Vec<u8>> = None;
         while let Some(key) = map.next_key(d)? {
             match key {
                 "repo-id" => strict::set_once(&mut repo_id, decode_repo_id(d)?)?,
@@ -240,6 +262,7 @@ impl SignedRefMap {
                 "signer" => strict::set_once(&mut signer, decode_device_id(d)?)?,
                 "signer-key" => strict::set_once(&mut signer_key, decode_identity_key(d)?)?,
                 "signature" => strict::set_once(&mut signature, strict::bytes_value(d)?)?,
+                "writer-token" => strict::set_once(&mut writer_token, strict::bytes_value(d)?)?,
                 other => return Err(DecodeError::UnknownKey(other.to_owned())),
             }
         }
@@ -251,6 +274,7 @@ impl SignedRefMap {
             signer: signer.ok_or(DecodeError::MissingField("signer"))?,
             signer_key: signer_key.ok_or(DecodeError::MissingField("signer-key"))?,
             signature: signature.ok_or(DecodeError::MissingField("signature"))?,
+            writer_token,
         })
     }
 }
@@ -377,6 +401,48 @@ mod tests {
             .insert("refs/heads/main".to_owned(), "c".repeat(40));
         assert_eq!(
             signed.verify(&signer, Some(&repo_a)).await.unwrap_err(),
+            SigRefsError::BadSignature
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_token_round_trips_detects_tampering_and_is_omitted_when_none() {
+        let signer = NodeIdentity::generate_es256();
+        let repo_id = RepoId::from_bytes([0x33; 32]);
+
+        let bare = SignedRefMap::sign(repo_id, sample_refs(), 1, 500, &signer)
+            .await
+            .unwrap();
+        let bare_cbor = to_vec(&bare);
+        assert!(
+            !bare_cbor
+                .windows(b"writer-token".len())
+                .any(|w| w == b"writer-token")
+        );
+
+        let token_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let mut with_tok = SignedRefMap::sign_with_token(
+            repo_id,
+            sample_refs(),
+            2,
+            501,
+            Some(token_bytes),
+            &signer,
+        )
+        .await
+        .unwrap();
+        with_tok.verify(&signer, Some(&repo_id)).await.unwrap();
+
+        let encoded = to_vec(&with_tok);
+        let decoded: SignedRefMap = decode_exact(&encoded).unwrap();
+        assert_eq!(decoded, with_tok);
+        let json = serde_json::to_string(&with_tok).unwrap();
+        let decoded_json: SignedRefMap = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded_json, with_tok);
+
+        with_tok.writer_token = Some(vec![0xCA, 0xFE]);
+        assert_eq!(
+            with_tok.verify(&signer, Some(&repo_id)).await.unwrap_err(),
             SigRefsError::BadSignature
         );
     }

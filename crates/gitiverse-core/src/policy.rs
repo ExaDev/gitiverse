@@ -32,6 +32,9 @@ impl RepoAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessGrant {
     PublicRead,
+    Authority {
+        actor: ActorId,
+    },
     Capability {
         capability: String,
         bearer: ActorId,
@@ -134,6 +137,15 @@ pub async fn evaluate_access(
     token: Option<&CoseSign1>,
 ) -> AccessDecision {
     let Some(token) = token else {
+        if let Some(actor) = caller
+            && ctx.authorities.contains(&actor)
+            && matches!(
+                action,
+                RepoAction::Read | RepoAction::Write | RepoAction::Maintain
+            )
+        {
+            return AccessDecision::Allow(AccessGrant::Authority { actor });
+        }
         if action == RepoAction::Read && ctx.visibility == RepoVisibility::Public {
             return AccessDecision::Allow(AccessGrant::PublicRead);
         }
@@ -452,6 +464,41 @@ mod tests {
             )
             .await
             .is_allowed()
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_authority_succeeds_without_token_except_for_ci() {
+        let founder = NodeIdentity::generate_es256();
+        let stranger = NodeIdentity::generate_es256();
+        let founder_id = ActorId(*founder.device_id());
+        let stranger_id = ActorId(*stranger.device_id());
+        let repo_id = RepoId::from_bytes([0x77; 32]);
+        let authorities = [founder_id];
+        let revocations = RevocationView::new();
+        let clock = FixedClock(NOW);
+        let ctx = AccessContext {
+            repo_id,
+            visibility: RepoVisibility::Private,
+            authorities: &authorities,
+            identity: &founder,
+            clock: &clock,
+            revocations: &revocations,
+        };
+
+        for action in [RepoAction::Read, RepoAction::Write, RepoAction::Maintain] {
+            assert_eq!(
+                evaluate_access(&ctx, action, Some(founder_id), None).await,
+                AccessDecision::Allow(AccessGrant::Authority { actor: founder_id })
+            );
+        }
+        assert_eq!(
+            evaluate_access(&ctx, RepoAction::Ci, Some(founder_id), None).await,
+            AccessDecision::Deny(AccessDenial::MissingToken)
+        );
+        assert_eq!(
+            evaluate_access(&ctx, RepoAction::Read, Some(stranger_id), None).await,
+            AccessDecision::Deny(AccessDenial::MissingToken)
         );
     }
 }
