@@ -1,0 +1,15 @@
+# Conventional Commits configuration for convco.
+# Below 1.0.0 convco follows Cargo's 0.x SemVer convention: a breaking change (`!` or `BREAKING CHANGE` footer) bumps the minor version and every other releasing commit (`feat`, `fix`, `perf`, `revert`, `refactor`, `build`) bumps the patch version. From 1.0.0 onwards `feat` bumps minor and breaking changes bump major. `docs`, `ci`, `test`, `style`, and `chore` release nothing on their own.
+header: ""
+types:
+  - {type: feat, increment: Minor, section: Features, hidden: false}
+  - {type: fix, increment: Patch, section: Bug Fixes, hidden: false}
+  - {type: perf, increment: Patch, section: Performance Improvements, hidden: false}
+  - {type: revert, increment: Patch, section: Reverts, hidden: false}
+  - {type: refactor, increment: Patch, section: Code Refactoring, hidden: false}
+  - {type: build, increment: Patch, section: Build System, hidden: false}
+  - {type: docs, increment: None, section: Documentation, hidden: false}
+  - {type: ci, increment: None, section: Continuous Integration, hidden: false}
+  - {type: test, increment: None, section: Tests, hidden: false}
+  - {type: style, increment: None, section: Styles, hidden: false}
+  - {type: chore, increment: None, section: Other, hidden: true}
