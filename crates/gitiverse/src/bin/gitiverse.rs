@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gitiverse::handler::{install_handler, open_url_in_browser, uninstall_handler};
+use gitiverse::handler::{
+    install_handler, open_url_in_browser, resolve_handler_binary_path, uninstall_handler,
+};
 use gitiverse_ci::CheckStatus;
 use gitiverse_cob::{IssueStatus, OpId, VerdictKind};
 use gitiverse_core::{
@@ -665,9 +667,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
         },
         Command::Open(args) => handle_open(&data_dir, args, json).await,
         Command::InstallHandler => {
-            let bin = std::env::current_exe()?
-                .canonicalize()
-                .or_else(|_| std::env::current_exe())?;
+            let exe = std::env::current_exe()?;
+            let bin = resolve_handler_binary_path(&exe);
             let res = install_handler(&bin)?;
             print_result(json, &res, || {
                 println!(
@@ -1536,7 +1537,12 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
                     "unexpected daemon response to RepoCreate".to_owned(),
                 ));
             };
-            run_git_push(data_dir, &repo_root, &format!("gitiverse://{}", st.repo_id)).await?;
+            run_git_push(
+                data_dir,
+                &repo_root,
+                &format!("gitiverse://{}", st.repo_id.to_hex()),
+            )
+            .await?;
             st.repo_id
         }
     };
@@ -1579,7 +1585,7 @@ async fn redeem_and_maybe_clone(
         let dir = dest.unwrap_or_else(|| {
             PathBuf::from(sanitise_clone_dir_name(&res.repo.name, &res.repo.repo_id))
         });
-        let remote_url = format!("gitiverse://{}", res.repo.repo_id);
+        let remote_url = format!("gitiverse://{}", res.repo.repo_id.to_hex());
         run_git_clone(data_dir, &remote_url, &dir).await?;
         Some(dir)
     };
@@ -1611,7 +1617,10 @@ async fn redeem_and_maybe_clone(
         if let Some(d) = &out.dest {
             println!("  cloned_to:  {}", d.display());
         } else {
-            println!("  clone:      git clone gitiverse://{}", out.repo_id);
+            println!(
+                "  clone:      git clone gitiverse://{}",
+                out.repo_id.to_hex()
+            );
         }
     });
     Ok(())
@@ -1699,8 +1708,8 @@ async fn handle_clone(
 
         let dest_dir = dest.unwrap_or_else(|| PathBuf::from(repo_id.to_hex()));
         let remote_url = match target_actor {
-            Some(actor) => format!("gitiverse://{actor}/{repo_id}"),
-            None => format!("gitiverse://{repo_id}"),
+            Some(actor) => format!("gitiverse://{}/{}", actor.to_hex(), repo_id.to_hex()),
+            None => format!("gitiverse://{}", repo_id.to_hex()),
         };
         run_git_clone(data_dir, &remote_url, &dest_dir).await?;
         #[derive(Serialize)]
@@ -1859,7 +1868,7 @@ async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), 
                 }
             } else {
                 println!("Repository {}", out.repo_id);
-                println!("  clone: git clone gitiverse://{}", out.repo_id);
+                println!("  clone: git clone gitiverse://{}", out.repo_id.to_hex());
             }
         });
         return Ok(());
@@ -2256,5 +2265,8 @@ mod tests {
             resolved_repo,
             format!("http://127.0.0.1:9420/#repo={repo_id}")
         );
+        let hex_repo_url = format!("gitiverse://{}", repo_id.to_hex());
+        let resolved_hex_repo = resolve_open_web_url(&hex_repo_url, "127.0.0.1:9420").unwrap();
+        assert_eq!(resolved_hex_repo, resolved_repo);
     }
 }
