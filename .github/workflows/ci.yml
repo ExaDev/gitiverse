@@ -219,8 +219,8 @@ jobs:
 
   plan-release:
     name: Plan Semantic Release
-    needs: [required-checks]
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [ci, crates]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.crates.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -248,7 +248,7 @@ jobs:
   build-release:
     name: Build Release (${{ matrix.asset }})
     needs: [plan-release]
-    if: needs.plan-release.outputs.should_release == 'true'
+    if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -331,7 +331,7 @@ jobs:
   release:
     name: Publish GitHub Release and Update Homebrew Formula
     needs: [plan-release, build-release]
-    if: needs.plan-release.outputs.should_release == 'true'
+    if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.build-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -428,8 +428,8 @@ jobs:
   # Each crate's initial release must be published once manually with an API token and configured with ExaDev/gitiverse and .github/workflows/ci.yml as its trusted publisher before this job can publish subsequent releases.
   publish-crates:
     name: Publish Crates to crates.io
-    needs: [required-checks, plan-release, release]
-    if: ${{ !cancelled() && needs.required-checks.result == 'success' && ((needs.release.result == 'success' && needs.release.outputs.published == 'true') || (github.event_name == 'workflow_dispatch' && needs.plan-release.outputs.should_release == 'false')) }}
+    needs: [ci, crates, plan-release, release]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.crates.result == 'success' && ((needs.release.result == 'success' && needs.release.outputs.published == 'true') || (github.event_name == 'workflow_dispatch' && needs.plan-release.outputs.should_release == 'false')) }}
     concurrency:
       group: publish-crates
       cancel-in-progress: false
