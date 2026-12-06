@@ -1,0 +1,6 @@
+packages:
+  - "."
+
+minimumReleaseAgeExclude:
+  - wire-mesh-core
+  - wire-mesh-browser

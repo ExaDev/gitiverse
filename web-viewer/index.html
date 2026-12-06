@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src wss: https: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <title>Gitiverse Repository Viewer</title>
+  <link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-row">
+        <a class="brand-link" href="../">Gitiverse</a>
+        <span class="badge">Zero-Trust Browser Viewer</span>
+      </div>
+      <div id="header-actions" class="header-actions"></div>
+    </div>
+  </header>
+  <main id="main" class="container" tabindex="-1">
+    <div id="app" class="app-root">
+      <section class="card" aria-busy="true">
+        <h1>Loading Gitiverse viewer</h1>
+        <p class="muted">Parsing invite fragment locally in your browser.</p>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

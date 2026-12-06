@@ -185,7 +185,7 @@ Compiled binaries are written to `target/debug/gitiverse` and `target/debug/git-
 ## Where to Go Next
 
 - Start sharing immediately by running `gitiverse share` inside any committed Git repository (or `gitiverse share --cap write --expires 12h`).
-- Review the static browser launcher source in [docs/open/index.html](docs/open/index.html) or open `http://127.0.0.1:9420/` while the daemon is running.
+- Review the browser repository viewer source in [web-viewer/](web-viewer/) or open `http://127.0.0.1:9420/` while the daemon is running.
 - Explore subcommands and `--json` automation options with `gitiverse --help` and `gitiverse <command> --help`.
 
 ## Getting Help

@@ -233,15 +233,56 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: convco check "$BASE..$HEAD"
 
+  web-viewer:
+    name: Web Viewer Lint, Typecheck, Test, and E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out gitiverse
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          package_json_file: web-viewer/package.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web-viewer/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir web-viewer install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm --dir web-viewer run lint
+
+      - name: Typecheck
+        run: pnpm --dir web-viewer run typecheck
+
+      - name: Build
+        run: pnpm --dir web-viewer run build
+
+      - name: Unit and integration tests
+        run: pnpm --dir web-viewer run test
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir web-viewer exec playwright install --with-deps chromium
+
+      - name: End-to-end Playwright verification
+        run: pnpm --dir web-viewer run test:e2e
+
   required-checks:
     name: Required Checks
-    needs: [ci, crates, commits, macos-app]
+    needs: [ci, crates, commits, macos-app, web-viewer]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job did not succeed
         run: |
-          if [[ "${{ needs.ci.result }}" != "success" || "${{ needs.crates.result }}" != "success" || "${{ needs.macos-app.result }}" != "success" || ( "${{ needs.commits.result }}" != "success" && "${{ needs.commits.result }}" != "skipped" ) ]]; then
+          if [[ "${{ needs.ci.result }}" != "success" || "${{ needs.crates.result }}" != "success" || "${{ needs.macos-app.result }}" != "success" || "${{ needs.web-viewer.result }}" != "success" || ( "${{ needs.commits.result }}" != "success" && "${{ needs.commits.result }}" != "skipped" ) ]]; then
             echo "One or more required jobs did not succeed:"
             echo '${{ toJSON(needs) }}'
             exit 1
@@ -249,8 +290,8 @@ jobs:
 
   plan-release:
     name: Plan Semantic Release
-    needs: [ci, crates]
-    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.crates.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    needs: [ci, crates, web-viewer]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.crates.result == 'success' && needs.web-viewer.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
