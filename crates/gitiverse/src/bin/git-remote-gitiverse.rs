@@ -223,6 +223,19 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                 writeln!(writer, "{oid} {name}")?;
             }
             if !for_push && !remote_refs.is_empty() {
+                for (name, oid) in &remote_refs {
+                    if let Some(rest) = name.strip_prefix("refs/peers/")
+                        && let Some((_, branch)) = rest.split_once("/heads/")
+                    {
+                        let local_branch_ref = format!("refs/heads/{branch}");
+                        if remote_refs.get(&local_branch_ref) != Some(oid) {
+                            let short_oid = &oid[..oid.len().min(7)];
+                            eprintln!(
+                                "hint: diverged collaborator branch {name} ({short_oid}); merge with: git fetch origin {name} && git merge FETCH_HEAD"
+                            );
+                        }
+                    }
+                }
                 let default_branch = if remote_refs.contains_key("refs/heads/main") {
                     Some("refs/heads/main")
                 } else if remote_refs.contains_key("refs/heads/master") {
