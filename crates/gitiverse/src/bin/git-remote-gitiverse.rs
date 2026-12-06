@@ -125,31 +125,39 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let url = match args.len() {
-        2 => args[1].as_str(),
-        3 => args[2].as_str(),
+    let (remote_name, url) = match args.len() {
+        2 => ("origin", args[1].as_str()),
+        3 => (
+            if args[1].starts_with("gitiverse://") {
+                "origin"
+            } else {
+                args[1].as_str()
+            },
+            args[2].as_str(),
+        ),
         _ => {
             eprintln!("usage: git-remote-gitiverse [<remote-name>] <gitiverse://url>");
             return ExitCode::FAILURE;
         }
     };
 
-    if let Err(err) = run_helper(url).await {
+    if let Err(err) = run_helper(remote_name, url).await {
         eprintln!("git-remote-gitiverse error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-async fn run_helper(url: &str) -> Result<(), NodeError> {
+async fn run_helper(remote_name: &str, url: &str) -> Result<(), NodeError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
-    run_helper_stdio(url, &mut reader, &mut writer).await
+    run_helper_stdio(remote_name, url, &mut reader, &mut writer).await
 }
 
 async fn run_helper_stdio<R: BufRead, W: Write>(
+    remote_name: &str,
     url: &str,
     reader: &mut R,
     writer: &mut W,
@@ -231,7 +239,7 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                         if remote_refs.get(&local_branch_ref) != Some(oid) {
                             let short_oid = &oid[..oid.len().min(7)];
                             eprintln!(
-                                "hint: diverged collaborator branch {name} ({short_oid}); merge with: git fetch origin {name} && git merge FETCH_HEAD"
+                                "hint: diverged collaborator branch {name} ({short_oid}); merge with: git fetch {remote_name} {name} && git merge FETCH_HEAD"
                             );
                         }
                     }
@@ -509,7 +517,7 @@ mod tests {
         let input = b"capabilities\n";
         let mut reader = io::Cursor::new(&input[..]);
         let mut out = Vec::new();
-        run_helper_stdio("gitiverse://test", &mut reader, &mut out)
+        run_helper_stdio("gitiverse", "gitiverse://test", &mut reader, &mut out)
             .await
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "fetch\npush\noption\n\n");
