@@ -49,7 +49,7 @@ Install published releases of `gitiverse` and `git-remote-gitiverse` from crates
 cargo install gitiverse
 ```
 
-Prebuilt binary tarballs (`gitiverse` and `git-remote-gitiverse`) for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux` are attached to each tagged release on [GitHub Releases](https://github.com/ExaDev/gitiverse/releases). To install directly from a local git clone:
+Prebuilt binary tarballs (`gitiverse` and `git-remote-gitiverse`) for `aarch64-macos`, `x86_64-macos`, `aarch64-linux`, and `x86_64-linux` are attached to each tagged release on [GitHub Releases](https://github.com/ExaDev/gitiverse/releases). To install directly from a local git clone (ensure Cargo's `bin` directory, normally `~/.cargo/bin`, is on `PATH` so `git` can invoke `git-remote-gitiverse`):
 
 ```sh
 cargo install --locked --path crates/gitiverse
@@ -63,14 +63,14 @@ You can also start the daemon explicitly in the background (`--background` / `-d
 
 ```sh
 gitiverse daemon start --background
-# Or run in foreground:
+# Or run in foreground (`gitiverse daemon` defaults to foreground start):
 gitiverse daemon start
 # Inspect or stop:
 gitiverse daemon status
 gitiverse daemon stop
 ```
 
-To write a non-default configuration before starting the daemon, initialise explicitly with `gitiverse init` (supports `--listen`, `--ws-listen`, `--web-listen`, `--no-web`, `--relay-hub`, `--no-hub`, `--no-tailscale`, `--no-lan`, `--ci`, `--ci-allow-local`, `--force`, and `--hub <addr>`). Note that each `gitiverse init` invocation resets unspecified flags back to their defaults unless already customised in config, so pick one configuration style per `$GITIVERSE_HOME`. LAN discovery binds UDP `0.0.0.0:47777` by default, so when running multiple daemons on the same machine pass `--no-lan` alongside distinct `--listen` and `--web-listen` (or `--no-web`) options; add `--no-hub` for fast local-only testing without connecting to `wss://mesh.exadev.io/`:
+To write a non-default configuration before starting the daemon, initialise explicitly with `gitiverse init` (supports `--listen`, `--ws-listen`, `--web-listen`, `--no-web`, `--relay-hub`, `--no-hub`, `--no-tailscale`, `--no-lan`, `--ci`, `--ci-allow-local`, `--force`, and `--hub <addr>`). Re-running `gitiverse init` updates `config.toml` directly even without `--force` and resets `--listen` to `0.0.0.0:9418` unless specified again. LAN discovery binds UDP `0.0.0.0:47777` by default, so when running multiple daemons on the same machine pass `--no-lan` alongside distinct `--listen` and `--web-listen` (or `--no-web`) options; add `--no-hub` for fast local-only testing without connecting to `wss://mesh.exadev.io/` (when `--no-hub`, `--no-tailscale`, and `--no-lan` are all set, reconnect local peers with `gitiverse peer connect <addr>` after restarting a daemon):
 
 ```sh
 # Local-only test configuration (no hub, no LAN broadcast, no Web UI):
@@ -110,7 +110,7 @@ gitiverse join 'gitiverse://invite#<payload>' [DEST]
 gitiverse clone 'gitiverse://invite#<payload>' [DEST]
 ```
 
-Once inside a shared or cloned working directory with a `gitiverse://` remote, `gitiverse repo info`, `gitiverse repo sync`, `gitiverse repo visibility`, and `gitiverse repo maintainer` automatically infer the repository from the current directory (explicit `<repo-id>` arguments remain supported from anywhere):
+Once inside a shared or cloned working directory with a `gitiverse://` remote, `gitiverse repo info`, `gitiverse repo sync`, `gitiverse repo visibility`, and `gitiverse repo maintainer` automatically infer the repository from the current directory (explicit `gitiverse:<64-hex>` repository IDs remain supported from anywhere, while `gitiverse://` URLs and `gitiverse clone` also accept bare 64-character hex IDs):
 
 ```sh
 gitiverse repo info
@@ -119,13 +119,13 @@ gitiverse repo visibility public
 gitiverse repo maintainer add <actor-id>
 ```
 
-To allow non-maintainer collaborators to onboard further collaborators (`--cap write` / `read` / `maintain`) without requiring the original inviter to remain online, pass `--delegations <N>` (`1` for live re-sharing, `2` to include offline encrypted `HubMailbox` invites):
+To allow non-maintainer collaborators to onboard further collaborators (`--cap write` / `read` / `maintain`) without requiring the original inviter to remain online, pass `--delegations <N>` (`1` for live re-sharing, `2` to include offline encrypted `HubMailbox` invites); delegated non-maintainer collaborators must pass their granted capability explicitly when re-sharing (for example `gitiverse share --cap write`, since bare `gitiverse share` defaults to `--cap read`):
 
 ```sh
 gitiverse share --cap write --delegations 1
 ```
 
-Repository maintainers can also promote peers directly (`gitiverse repo maintainer add [repo-id] <actor-id>`), authorising them without a delegation hop limit. When peers push commits concurrently on separate nodes, replication preserves every collaborator's diverged branch non-destructively under `refs/peers/<signer>/heads/<branch>` so another peer's work is never overwritten (`git push` against a single local node that already holds newer synced commits still requires fetching and merging first, or `--force`); `git fetch` and `gitiverse repo info` report diverged peer branches with ready-to-run `git merge refs/peers/...` hints, and the interactive daemon synchronises known repositories automatically on peer directory changes, mailbox notices, and periodic intervals.
+Repository maintainers can also promote peers directly (`gitiverse repo maintainer add [repo-id] <actor-id>`), authorising them without a delegation hop limit. When peers push commits concurrently on separate nodes, replication preserves every collaborator's diverged branch non-destructively under `refs/peers/<signer>/heads/<branch>` so another peer's work is never overwritten (`git push` against a single local node that already holds newer synced commits still requires fetching and merging first, or `--force`); `git fetch` and `gitiverse repo info` report diverged peer branches with ready-to-run `git fetch <remote> refs/peers/... && git merge FETCH_HEAD` hints, and the interactive daemon synchronises known repositories automatically on peer directory changes, mailbox notices, and periodic intervals.
 
 To make clicked `gitiverse://` links open directly into your local Web UI confirmation prompt, register the OS protocol handler once per machine:
 
@@ -142,10 +142,10 @@ gitiverse invite revoke <invite-id-hex>
 
 ### Manual Git Remote Workflow
 
-For direct control over repository creation, visibility (`--visibility public|private`, defaulting to `public`), and explicit peer connections while a daemon is running:
+For direct control over repository creation, visibility (`--visibility public|private`, defaulting to `public`), and explicit peer connections while a daemon is running (creating a `private` repository requires inviting collaborators via `gitiverse share --repo gitiverse:<repo-id>` + `gitiverse join`, or making it `public`, before peers can clone it; if `git-lfs` prints a lock-check warning on manually added remotes, silence it per repo with `git config --local lfs.https://gitiverse///<repo-id>.git/info/lfs.locksverify false`):
 
 ```sh
-gitiverse repo create my-repo --visibility private --description "Peer-to-peer repository"
+gitiverse repo create my-repo --visibility public --description "Peer-to-peer repository"
 # Copy the 64-character hex <repo-id> after gitiverse: into git remote add below
 # (`gitiverse://gitiverse:<repo-id>` is also accepted)
 mkdir my-repo && cd my-repo
