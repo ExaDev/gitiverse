@@ -1,7 +1,7 @@
 class Gitiverse < Formula
   desc "Decentralised peer-to-peer Git forge built on wire-mesh"
   homepage "https://github.com/ExaDev/gitiverse"
-  version "0.3.1"
+  version "0.3.2"
   license "MIT"
   head "https://github.com/ExaDev/gitiverse.git", branch: "main"
 
@@ -9,21 +9,21 @@ class Gitiverse < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.1/gitiverse-aarch64-macos.tar.gz"
-      sha256 "f4a7af2ab1cec0db07a184f3730fc537dc595aad02047b11854944617ac454c8"
+      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.2/gitiverse-aarch64-macos.tar.gz"
+      sha256 "b2c6d1b5ae40d7593534caf1c4070777c30c7626bc8cdde1d49c85cb853ef680"
     else
-      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.1/gitiverse-x86_64-macos.tar.gz"
-      sha256 "12a757c707fd347ec0fb78fad2e1ad229bf5a4562fa7cf56489ae838169fe038"
+      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.2/gitiverse-x86_64-macos.tar.gz"
+      sha256 "e4d023968582e02ab1411f24d09f2d1864d52c6ae764c129cf799574fd24f2ae"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.1/gitiverse-aarch64-linux.tar.gz"
-      sha256 "63f353a7c92595dc4b24845ca50ec88e301e506be6fa5a6fd40208700e10ab60"
+      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.2/gitiverse-aarch64-linux.tar.gz"
+      sha256 "b66452b6060674c0ef0493971f6daaeedf0fb52da0baceda6ba1094980ddb4cc"
     else
-      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.1/gitiverse-x86_64-linux.tar.gz"
-      sha256 "3186541f6f09a437903ed2b5ee423ef0082bfc7e0877fcb2e95f13e92e2ab3d0"
+      url "https://github.com/ExaDev/gitiverse/releases/download/v0.3.2/gitiverse-x86_64-linux.tar.gz"
+      sha256 "c3601984deea80f6f51e0efb8f1a4971c63b2a931af6be7f3f9bc0905f4ebed7"
     end
   end
 
