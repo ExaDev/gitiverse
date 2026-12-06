@@ -1,3 +1,8 @@
 target/
 .DS_Store
 .wire-mesh-tmp.*
+_site/
+web-viewer/node_modules/
+web-viewer/dist/
+web-viewer/test-results/
+web-viewer/playwright-report/
