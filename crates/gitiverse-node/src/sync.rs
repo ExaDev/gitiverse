@@ -81,6 +81,7 @@ use crate::tailscale::is_tailscale_address;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const DEFAULT_BULK_WINDOW: u64 = 512 * 1024;
@@ -2454,8 +2455,12 @@ impl NodeRuntime {
             .find_token_for(&repo_id, RepoAction::Read, explicit_token)
             .await?;
 
+        let info_timeout = match route {
+            PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
+            PeerRoute::Relayed { .. } => RELAY_LIVENESS_TIMEOUT,
+        };
         let info_resp = self
-            .fetch_remote_repo_info(route, repo_id, read_token.clone())
+            .fetch_remote_repo_info_with_timeout(route, repo_id, read_token.clone(), info_timeout)
             .await?;
         if let GitiverseResponse::RepoInfo {
             name,
@@ -3137,76 +3142,80 @@ impl NodeRuntime {
             if local_visibility == Some(RepoVisibility::Private)
                 && !self.hub_sessions.read().await.is_empty()
             {
-                let mut extra_peers = Vec::new();
-                if let Ok(known_peers) = self.peers.list().await {
-                    for p in known_peers {
-                        if p.actor_id != own_actor
-                            && !pulled_mailboxes.contains(&p.actor_id)
-                            && !extra_peers.contains(&p.actor_id)
-                        {
-                            extra_peers.push(p.actor_id);
-                        }
-                    }
-                }
-                {
-                    let hubs = self.hub_sessions.read().await;
-                    for hub in hubs.iter() {
-                        for entry in hub.session.directory().await {
-                            let candidate = ActorId(entry.device);
-                            if candidate != own_actor
-                                && !pulled_mailboxes.contains(&candidate)
-                                && !extra_peers.contains(&candidate)
+                // Skip scanning directory strangers once a peer synced or local state already identifies collaborators; keep discovery only for cold newcomer gaps.
+                if synced.is_none() && (local_state.is_none() || targeted_peers.is_empty()) {
+                    let mut extra_peers = Vec::new();
+                    if let Ok(known_peers) = self.peers.list().await {
+                        for p in known_peers {
+                            if p.actor_id != own_actor
+                                && !pulled_mailboxes.contains(&p.actor_id)
+                                && !extra_peers.contains(&p.actor_id)
                             {
-                                extra_peers.push(candidate);
+                                extra_peers.push(p.actor_id);
                             }
                         }
                     }
-                }
-                let extra_batch: Vec<ActorId> = extra_peers.into_iter().take(32).collect();
-                if !extra_batch.is_empty() {
-                    let hubs = self.hub_sessions.read().await.clone();
-                    for hub in hubs {
-                        let mut sent = false;
-                        for candidate in &extra_batch {
-                            let target_dev = *candidate.as_device_id();
-                            let current_head =
-                                head_seq_for(&*self.storage, &target_dev).await.unwrap_or(0);
-                            {
-                                let mut map = hub
-                                    .mailbox_confirm
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                map.insert(target_dev, current_head);
-                            }
-                            if hub
-                                .session
-                                .send_data_frame(DataFrame::Request(DataRequestFrame {
-                                    peer: target_dev,
-                                    from_seq: current_head,
-                                }))
-                                .await
-                                .is_ok()
-                            {
-                                sent = true;
-                            }
-                        }
-                        if sent {
-                            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-                            loop {
-                                let remaining =
-                                    deadline.saturating_duration_since(tokio::time::Instant::now());
-                                if remaining.is_zero() {
-                                    break;
-                                }
-                                let notified = hub.mailbox_notify.notified();
-                                if tokio::time::timeout(remaining, notified).await.is_err() {
-                                    break;
+                    {
+                        let hubs = self.hub_sessions.read().await;
+                        for hub in hubs.iter() {
+                            for entry in hub.session.directory().await {
+                                let candidate = ActorId(entry.device);
+                                if candidate != own_actor
+                                    && !pulled_mailboxes.contains(&candidate)
+                                    && !extra_peers.contains(&candidate)
+                                {
+                                    extra_peers.push(candidate);
                                 }
                             }
                         }
                     }
-                    for candidate in extra_batch {
-                        pulled_mailboxes.insert(candidate);
+                    let extra_batch: Vec<ActorId> = extra_peers.into_iter().take(32).collect();
+                    if !extra_batch.is_empty() {
+                        let hubs = self.hub_sessions.read().await.clone();
+                        for hub in hubs {
+                            let mut sent = false;
+                            for candidate in &extra_batch {
+                                let target_dev = *candidate.as_device_id();
+                                let current_head =
+                                    head_seq_for(&*self.storage, &target_dev).await.unwrap_or(0);
+                                {
+                                    let mut map = hub
+                                        .mailbox_confirm
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    map.insert(target_dev, current_head);
+                                }
+                                if hub
+                                    .session
+                                    .send_data_frame(DataFrame::Request(DataRequestFrame {
+                                        peer: target_dev,
+                                        from_seq: current_head,
+                                    }))
+                                    .await
+                                    .is_ok()
+                                {
+                                    sent = true;
+                                }
+                            }
+                            if sent {
+                                let deadline =
+                                    tokio::time::Instant::now() + Duration::from_millis(300);
+                                loop {
+                                    let remaining = deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    let notified = hub.mailbox_notify.notified();
+                                    if tokio::time::timeout(remaining, notified).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        for candidate in extra_batch {
+                            pulled_mailboxes.insert(candidate);
+                        }
                     }
                 }
                 for discovered in self.collect_repo_peer_targets(&repo_id).await {
@@ -5003,5 +5012,244 @@ mod tests {
                 "wss://peer.example.com/ws".to_owned(),
             ]
         );
+    }
+
+    struct StalledReadHandler {
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ManageRequestHandler for StalledReadHandler {
+        async fn handle(&self, _request: IncomingManageRequest) -> ManageOutcome {
+            self.release.notified().await;
+            error_outcome("timeout", "released")
+        }
+    }
+
+    fn test_node_config(data_dir: &std::path::Path) -> NodeConfig {
+        let mut cfg = NodeConfig::with_data_dir(data_dir);
+        cfg.listen_addr = "127.0.0.1:0".to_owned();
+        cfg.require_client_cert = true;
+        cfg.ws_listen_addr = None;
+        cfg.lan_discovery.enabled = false;
+        cfg.auto_dial_discovered_peers = false;
+        cfg.enable_relay_hub = false;
+        cfg.ci.enabled = false;
+        cfg
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relayed_sync_from_route_times_out_unresponsive_peer_at_liveness_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub_cfg = test_node_config(&tmp.path().join("hub"));
+        hub_cfg.enable_relay_hub = true;
+        let hub = crate::daemon::NodeDaemon::start(hub_cfg).await.unwrap();
+
+        let mut reader_cfg = test_node_config(&tmp.path().join("reader"));
+        reader_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+        let reader = crate::daemon::NodeDaemon::start(reader_cfg).await.unwrap();
+
+        // Connect an unresponsive relayed peer whose CAP_READ handler holds requests open until released.
+        let stalled_rt = NodeRuntime::open(test_node_config(&tmp.path().join("stalled")))
+            .await
+            .unwrap();
+        let stalled_actor = stalled_rt.actor_id();
+        let release = Arc::new(Notify::new());
+        let mut registry = HandlerRegistry::new();
+        registry = registry.register(
+            CAP_READ,
+            Arc::new(StalledReadHandler {
+                release: Arc::clone(&release),
+            }),
+        );
+        let id_port = stalled_rt.identity.identity_port();
+        let clock = Arc::clone(&stalled_rt.clock);
+        let gossip_cfg = GossipConfig {
+            identity: Arc::clone(&id_port),
+            clock: Arc::clone(&clock),
+            addresses: Vec::new(),
+            accepted: false,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        };
+        let relay_id = Arc::clone(&id_port);
+        let relay_clock = Arc::clone(&clock);
+        let options = SessionOptions::new()
+            .relayed(move |link| {
+                let channels = Arc::new(RelayChannels::new(
+                    relay_id,
+                    RelayClient::hello_sender(Arc::clone(&link)),
+                    relay_clock,
+                    RelayOptions::default(),
+                ));
+                Arc::new(RelayClient::new(link, channels))
+            })
+            .gossiping(gossip_cfg)
+            .hub_address(hub.listen_addr.clone());
+        let conn = stalled_rt
+            .dial_transport(&hub.listen_addr, None)
+            .await
+            .unwrap();
+        let (stalled_session, mut stalled_events) =
+            Session::accept_with(conn, [DOMAIN_ID.to_owned()], registry, options)
+                .await
+                .unwrap();
+        let stalled_drain =
+            tokio::spawn(async move { while stalled_events.recv().await.is_some() {} });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let route = loop {
+            if let Some(r @ PeerRoute::Relayed { .. }) =
+                reader.runtime.resolve_route(&stalled_actor).await
+            {
+                break r;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for relayed route to stalled peer"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let repo_id = RepoId::from_bytes([0x42; 32]);
+        let started = tokio::time::Instant::now();
+        let result = reader.runtime.sync_from_route(&route, repo_id, None).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.is_err(),
+            "sync_from_route against unresponsive relayed peer must error: {result:?}"
+        );
+        assert!(
+            elapsed >= RELAY_LIVENESS_TIMEOUT.saturating_sub(Duration::from_millis(250)),
+            "expected timeout near RELAY_LIVENESS_TIMEOUT ({RELAY_LIVENESS_TIMEOUT:?}), failed too early in {elapsed:?}: {result:?}"
+        );
+        assert!(
+            elapsed < DEFAULT_REQUEST_TIMEOUT / 2,
+            "relayed probe stalled for {elapsed:?}, expected well below DEFAULT_REQUEST_TIMEOUT ({DEFAULT_REQUEST_TIMEOUT:?})"
+        );
+
+        release.notify_waiters();
+        let _ = stalled_session.close().await;
+        stalled_drain.abort();
+        reader.shutdown().await;
+        hub.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_sync_repo_skips_stranger_directory_scan_when_collaborators_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub_cfg = test_node_config(&tmp.path().join("hub"));
+        hub_cfg.enable_relay_hub = true;
+        hub_cfg.mailbox_limits.enabled = true;
+        let hub = crate::daemon::NodeDaemon::start(hub_cfg).await.unwrap();
+
+        let mut alice_cfg = test_node_config(&tmp.path().join("alice"));
+        alice_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+        let alice = crate::daemon::NodeDaemon::start(alice_cfg).await.unwrap();
+
+        let mut bob_cfg = test_node_config(&tmp.path().join("bob"));
+        bob_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+        let bob = crate::daemon::NodeDaemon::start(bob_cfg).await.unwrap();
+
+        let mut stranger_cfg = test_node_config(&tmp.path().join("stranger"));
+        stranger_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+        let stranger = crate::daemon::NodeDaemon::start(stranger_cfg)
+            .await
+            .unwrap();
+        let stranger_dev = *stranger.actor_id.as_device_id();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_bob = matches!(
+                alice.runtime.resolve_route(&bob.actor_id).await,
+                Some(PeerRoute::Relayed { .. })
+            );
+            let has_stranger = matches!(
+                alice.runtime.resolve_route(&stranger.actor_id).await,
+                Some(PeerRoute::Relayed { .. })
+            );
+            if has_bob && has_stranger {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for hub directory routes"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let created = bob
+            .runtime
+            .repos
+            .create_repo(
+                "collab-private".to_owned(),
+                String::new(),
+                RepoVisibility::Private,
+                gitiverse_core::MergePolicy::default(),
+                vec![alice.actor_id],
+            )
+            .await
+            .unwrap();
+        let repo_id = created.repo_id;
+
+        // Initial targeted sync pulls repo state from Bob and records Bob as a collaborator.
+        let _ = alice
+            .runtime
+            .sync_repo(repo_id, Some(bob.actor_id), None)
+            .await
+            .unwrap();
+
+        let has_stranger_confirm = || async {
+            let hubs = alice.runtime.hub_sessions.read().await;
+            hubs.iter().any(|h| {
+                h.mailbox_confirm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&stranger_dev)
+            })
+        };
+
+        // 1. synced.is_some(): Bob is online; stranger directory scan must not run.
+        let _ = alice.runtime.sync_repo(repo_id, None, None).await.unwrap();
+        assert!(
+            !has_stranger_confirm().await,
+            "sync_repo must not scan hub directory strangers when synced.is_some()"
+        );
+
+        // 2. synced.is_none() with local_state.is_some() && !targeted_peers.is_empty(): Bob offline; stranger scan must still be skipped.
+        bob.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = alice.runtime.sync_repo(repo_id, None, None).await.unwrap();
+        assert!(
+            !has_stranger_confirm().await,
+            "sync_repo must not scan hub directory strangers when local_state and targeted_peers cover collaborators"
+        );
+
+        // 3. synced.is_none() && targeted_peers.is_empty(): cold local private repo with no peers falls back to stranger discovery.
+        let isolated = alice
+            .runtime
+            .repos
+            .create_repo(
+                "cold-private".to_owned(),
+                String::new(),
+                RepoVisibility::Private,
+                gitiverse_core::MergePolicy::default(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let _ = alice
+            .runtime
+            .sync_repo(isolated.repo_id, None, None)
+            .await
+            .unwrap();
+        assert!(
+            has_stranger_confirm().await,
+            "sync_repo should scan directory strangers when synced.is_none() and targeted_peers is empty"
+        );
+
+        stranger.shutdown().await;
+        alice.shutdown().await;
+        hub.shutdown().await;
     }
 }
