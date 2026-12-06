@@ -1,8 +1,12 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gitiverse::handler::{
@@ -15,19 +19,21 @@ use gitiverse_core::{
     RepoVisibility,
 };
 use gitiverse_node::{
-    DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, GITIVERSE_HOME_ENV, IpcPayload,
-    IpcRequest, IpcResponse, NodeConfig, NodeDaemon, NodeError, NodeRuntime, PersistentIdentity,
-    execute_ipc_request, normalize_hub_url, parse_peer_address, resolve_data_dir,
-    send_request_home, start_web_server,
+    DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, DaemonStatus, GITIVERSE_HOME_ENV,
+    InviteCreateResult, IpcPayload, IpcRequest, IpcResponse, NodeConfig, NodeDaemon, NodeError,
+    NodeRuntime, PersistentIdentity, execute_ipc_request, normalize_hub_url, parse_peer_address,
+    resolve_data_dir, send_request_home, start_web_server,
 };
 use serde::Serialize;
+
+const NO_AUTOSTART_ENV: &str = "GITIVERSE_NO_AUTOSTART";
 
 #[derive(Parser)]
 #[command(
     name = "gitiverse",
     version,
     about = "Decentralised peer-to-peer Git forge built on wire-mesh",
-    after_help = "Examples:\n  gitiverse daemon start\n  gitiverse share\n  gitiverse join 'gitiverse://invite#<payload>'\n  gitiverse clone gitiverse://<repo-id>"
+    after_help = "Examples:\n  gitiverse share --cap write\n  gitiverse join 'https://exadev.github.io/gitiverse/open#...'\n  gitiverse daemon start --background\n  gitiverse clone gitiverse://<repo-id>"
 )]
 struct Cli {
     /// Override node home directory (defaults to $GITIVERSE_HOME or ~/.local/share/gitiverse).
@@ -113,7 +119,7 @@ struct InitArgs {
 struct ShareArgs {
     /// Optional repository name when creating and sharing the current Git repository.
     name: Option<String>,
-    /// Share an existing local repository ID instead of creating and pushing the current directory.
+    /// Share an existing local repository ID instead of detecting or creating from the current directory.
     #[arg(long, value_name = "REPO_ID")]
     repo: Option<RepoId>,
     /// Mark newly created repository as public instead of private.
@@ -122,6 +128,9 @@ struct ShareArgs {
     /// Capability granted when the invite link is redeemed.
     #[arg(long, value_enum, default_value = "read")]
     cap: CapArg,
+    /// Human-readable invite validity duration (for example: 30m, 12h, 7d, 86400s).
+    #[arg(long, value_name = "DURATION", conflicts_with = "expires_secs")]
+    expires: Option<String>,
     /// Invite validity and capability duration in seconds.
     #[arg(long, default_value_t = 86_400)]
     expires_secs: u64,
@@ -137,6 +146,21 @@ struct ShareArgs {
     /// Override HTTPS static launcher base URL.
     #[arg(long, value_name = "URL")]
     https_base: Option<String>,
+    /// Git remote name to add or reuse when sharing a working tree.
+    #[arg(long, default_value = "gitiverse", value_name = "NAME")]
+    remote: String,
+    /// Push without adding or updating a Git remote in the local repository.
+    #[arg(long)]
+    no_remote: bool,
+    /// Create a brand-new shared repository even if a gitiverse remote already exists.
+    #[arg(long)]
+    new: bool,
+    /// Print full technical identifiers and all invite link formats.
+    #[arg(short, long)]
+    verbose: bool,
+    /// Fail instead of starting the background daemon automatically when no daemon is running.
+    #[arg(long)]
+    no_autostart: bool,
 }
 
 #[derive(Args)]
@@ -148,6 +172,9 @@ struct JoinArgs {
     /// Redeem access token and sync metadata without running git clone.
     #[arg(long)]
     no_clone: bool,
+    /// Fail instead of starting the background daemon automatically when no daemon is running.
+    #[arg(long)]
+    no_autostart: bool,
 }
 
 #[derive(Args)]
@@ -159,6 +186,9 @@ struct CloneArgs {
     /// Optional peer ActorId or address hint.
     #[arg(long)]
     peer: Option<String>,
+    /// Fail instead of starting the background daemon automatically when no daemon is running.
+    #[arg(long)]
+    no_autostart: bool,
 }
 
 #[derive(Args)]
@@ -185,6 +215,9 @@ struct OpenArgs {
     /// Print the resolved local Web UI or clone action instead of launching a browser.
     #[arg(long)]
     no_browser: bool,
+    /// Fail instead of starting the background daemon automatically when no daemon is running.
+    #[arg(long)]
+    no_autostart: bool,
 }
 
 #[derive(Args)]
@@ -202,8 +235,12 @@ struct DaemonArgs {
 
 #[derive(Subcommand)]
 enum DaemonSubcommand {
-    /// Run the daemon in the foreground.
-    Start,
+    /// Run the daemon (foreground by default, or detached with --background).
+    Start {
+        /// Detach and run the daemon in the background, logging to <home>/daemon.log.
+        #[arg(short = 'd', long)]
+        background: bool,
+    },
     /// Query status from the running daemon.
     Status,
     /// Stop the running daemon gracefully.
@@ -275,27 +312,37 @@ enum RepoSubcommand {
     /// List local repositories.
     List,
     /// Show repository manifest and governance metadata.
-    Info { repo_id: RepoId },
+    Info {
+        /// Repository ID (inferred from current directory's gitiverse remote when omitted).
+        repo_id: Option<RepoId>,
+    },
     /// Clone a repository into a working directory via git-remote-gitiverse or a magic link.
     Clone {
         target: String,
         dest: Option<PathBuf>,
         #[arg(long)]
         peer: Option<String>,
+        /// Fail instead of starting the background daemon automatically when no daemon is running.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Synchronise Git refs, packs, COBs, and checks with peers or hubs.
     Sync {
-        repo_id: RepoId,
+        /// Repository ID (inferred from current directory's gitiverse remote when omitted).
+        repo_id: Option<RepoId>,
         #[arg(long)]
         peer: Option<ActorId>,
         #[arg(long)]
         publish_mailbox: bool,
     },
-    /// Change repository visibility via governance COB.
+    /// Change repository visibility via governance COB (`[REPO_ID] <VISIBILITY>`).
     Visibility {
-        repo_id: RepoId,
-        #[arg(value_enum)]
-        visibility: VisibilityArg,
+        /// Target visibility (`public` or `private`), or repository ID when specifying `<REPO_ID> <VISIBILITY>`.
+        #[arg(value_name = "VISIBILITY_OR_REPO")]
+        first: String,
+        /// Target visibility when a repository ID is specified first.
+        #[arg(value_enum, value_name = "VISIBILITY")]
+        visibility: Option<VisibilityArg>,
     },
     /// Add or remove repository maintainers via governance COB.
     Maintainer(MaintainerArgs),
@@ -309,8 +356,24 @@ struct MaintainerArgs {
 
 #[derive(Subcommand)]
 enum MaintainerSubcommand {
-    Add { repo_id: RepoId, actor_id: ActorId },
-    Remove { repo_id: RepoId, actor_id: ActorId },
+    /// Add a repository maintainer (`[REPO_ID] <ACTOR_ID>`).
+    Add {
+        /// Collaborator ActorId, or repository ID when specifying `<REPO_ID> <ACTOR_ID>`.
+        #[arg(value_name = "ACTOR_OR_REPO")]
+        first: String,
+        /// Collaborator ActorId when a repository ID is specified first.
+        #[arg(value_name = "ACTOR_ID")]
+        second: Option<ActorId>,
+    },
+    /// Remove a repository maintainer (`[REPO_ID] <ACTOR_ID>`).
+    Remove {
+        /// Collaborator ActorId, or repository ID when specifying `<REPO_ID> <ACTOR_ID>`.
+        #[arg(value_name = "ACTOR_OR_REPO")]
+        first: String,
+        /// Collaborator ActorId when a repository ID is specified first.
+        #[arg(value_name = "ACTOR_ID")]
+        second: Option<ActorId>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -647,10 +710,26 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
         }
         Command::Share(args) => handle_share(&data_dir, args, json).await,
         Command::Join(args) => {
-            redeem_and_maybe_clone(&data_dir, args.link, args.dest, args.no_clone, json).await
+            redeem_and_maybe_clone(
+                &data_dir,
+                args.link,
+                args.dest,
+                args.no_clone,
+                args.no_autostart,
+                json,
+            )
+            .await
         }
         Command::Clone(args) => {
-            handle_clone(&data_dir, args.target, args.dest, args.peer, json).await
+            handle_clone(
+                &data_dir,
+                args.target,
+                args.dest,
+                args.peer,
+                args.no_autostart,
+                json,
+            )
+            .await
         }
         Command::Invite(args) => match args.action {
             InviteSubcommand::List => {
@@ -691,24 +770,35 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             });
             Ok(())
         }
-        Command::Daemon(args) => match args.action.unwrap_or(DaemonSubcommand::Start) {
-            DaemonSubcommand::Start => {
-                std::fs::create_dir_all(&data_dir)?;
-                let _ = PersistentIdentity::load_or_generate(&data_dir)?;
-                let cfg = NodeConfig::load_or_init_interactive(&data_dir)?;
-                NodeDaemon::run_foreground(cfg).await
+        Command::Daemon(args) => {
+            match args
+                .action
+                .unwrap_or(DaemonSubcommand::Start { background: false })
+            {
+                DaemonSubcommand::Start { background: false } => {
+                    std::fs::create_dir_all(&data_dir)?;
+                    let _ = PersistentIdentity::load_or_generate(&data_dir)?;
+                    let cfg = NodeConfig::load_or_init_interactive(&data_dir)?;
+                    NodeDaemon::run_foreground(cfg).await
+                }
+                DaemonSubcommand::Start { background: true } => {
+                    let st = spawn_background_daemon(&data_dir).await?;
+                    let payload = IpcPayload::Status(st);
+                    print_payload(json, &payload);
+                    Ok(())
+                }
+                DaemonSubcommand::Status => {
+                    let payload = call_ipc(&data_dir, IpcRequest::Status, false).await?;
+                    print_payload(json, &payload);
+                    Ok(())
+                }
+                DaemonSubcommand::Stop => {
+                    let payload = call_ipc(&data_dir, IpcRequest::Shutdown, false).await?;
+                    print_payload(json, &payload);
+                    Ok(())
+                }
             }
-            DaemonSubcommand::Status => {
-                let payload = call_ipc(&data_dir, IpcRequest::Status, false).await?;
-                print_payload(json, &payload);
-                Ok(())
-            }
-            DaemonSubcommand::Stop => {
-                let payload = call_ipc(&data_dir, IpcRequest::Shutdown, false).await?;
-                print_payload(json, &payload);
-                Ok(())
-            }
-        },
+        }
         Command::Web(args) => {
             let cfg = NodeConfig::load_or_default(&data_dir)?;
             let bind_addr = args.listen.unwrap_or_else(|| {
@@ -824,22 +914,31 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 Ok(())
             }
             RepoSubcommand::Info { repo_id } => {
-                let payload = call_ipc(&data_dir, IpcRequest::RepoInfo { repo_id }, true).await?;
-                print_payload(json, &payload);
-                Ok(())
+                let resolved_id = match repo_id {
+                    Some(id) => id,
+                    None => resolve_cwd_repo_id().await?,
+                };
+                handle_repo_info(&data_dir, resolved_id, json).await
             }
-            RepoSubcommand::Clone { target, dest, peer } => {
-                handle_clone(&data_dir, target, dest, peer, json).await
-            }
+            RepoSubcommand::Clone {
+                target,
+                dest,
+                peer,
+                no_autostart,
+            } => handle_clone(&data_dir, target, dest, peer, no_autostart, json).await,
             RepoSubcommand::Sync {
                 repo_id,
                 peer,
                 publish_mailbox,
             } => {
+                let resolved_id = match repo_id {
+                    Some(id) => id,
+                    None => resolve_cwd_repo_id().await?,
+                };
                 let payload = call_ipc(
                     &data_dir,
                     IpcRequest::RepoSync {
-                        repo_id,
+                        repo_id: resolved_id,
                         peer,
                         publish_mailbox,
                     },
@@ -849,15 +948,13 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 print_payload(json, &payload);
                 Ok(())
             }
-            RepoSubcommand::Visibility {
-                repo_id,
-                visibility,
-            } => {
+            RepoSubcommand::Visibility { first, visibility } => {
+                let (resolved_id, vis) = parse_visibility_args(&first, visibility).await?;
                 let payload = call_ipc(
                     &data_dir,
                     IpcRequest::RepoSetVisibility {
-                        repo_id,
-                        visibility: visibility.into(),
+                        repo_id: resolved_id,
+                        visibility: vis.into(),
                     },
                     true,
                 )
@@ -866,11 +963,12 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 Ok(())
             }
             RepoSubcommand::Maintainer(m) => match m.action {
-                MaintainerSubcommand::Add { repo_id, actor_id } => {
+                MaintainerSubcommand::Add { first, second } => {
+                    let (resolved_id, actor_id) = parse_maintainer_args(&first, second).await?;
                     let payload = call_ipc(
                         &data_dir,
                         IpcRequest::RepoAddMaintainer {
-                            repo_id,
+                            repo_id: resolved_id,
                             maintainer: actor_id,
                         },
                         true,
@@ -879,11 +977,12 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                     print_payload(json, &payload);
                     Ok(())
                 }
-                MaintainerSubcommand::Remove { repo_id, actor_id } => {
+                MaintainerSubcommand::Remove { first, second } => {
+                    let (resolved_id, actor_id) = parse_maintainer_args(&first, second).await?;
                     let payload = call_ipc(
                         &data_dir,
                         IpcRequest::RepoRemoveMaintainer {
-                            repo_id,
+                            repo_id: resolved_id,
                             maintainer: actor_id,
                         },
                         true,
@@ -1309,6 +1408,17 @@ fn init_node_config(data_dir: &Path, args: &InitArgs) -> Result<NodeConfig, Node
     Ok(cfg)
 }
 
+fn enrich_ipc_error(err: NodeError) -> NodeError {
+    match err {
+        NodeError::Ipc(ref msg) if msg.contains("cannot connect to gitiverse daemon") => {
+            NodeError::Ipc(format!(
+                "{msg}; start it with `gitiverse daemon start --background` or `gitiverse daemon start`"
+            ))
+        }
+        other => other,
+    }
+}
+
 async fn call_ipc(
     data_dir: &Path,
     req: IpcRequest,
@@ -1321,14 +1431,206 @@ async fn call_ipc(
         }
         Err(err) if allow_offline => {
             if !data_dir.join("identity").exists() {
-                return Err(err);
+                return Err(enrich_ipc_error(err));
             }
             let cfg = NodeConfig::load_or_default(data_dir)?;
             let sock = cfg.resolved_socket_path();
             let runtime = NodeRuntime::open(cfg).await?;
             execute_ipc_request(&runtime, req, None, &sock).await
         }
-        Err(err) => Err(err),
+        Err(err) => Err(enrich_ipc_error(err)),
+    }
+}
+
+fn autostart_disabled(no_autostart_flag: bool) -> bool {
+    no_autostart_flag
+        || std::env::var(NO_AUTOSTART_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn read_log_tail(log_path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = std::fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+async fn query_daemon_status(data_dir: &Path) -> Option<DaemonStatus> {
+    match send_request_home(data_dir, &IpcRequest::Status).await {
+        Ok(IpcResponse::Ok { payload }) => match *payload {
+            IpcPayload::Status(st) => Some(st),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn spawn_background_daemon(data_dir: &Path) -> Result<DaemonStatus, NodeError> {
+    if let Some(existing) = query_daemon_status(data_dir).await {
+        return Ok(existing);
+    }
+    std::fs::create_dir_all(data_dir)?;
+    let _ = PersistentIdentity::load_or_generate(data_dir)?;
+    let cfg = NodeConfig::load_or_init_interactive(data_dir)?;
+
+    let exe = std::env::current_exe()?;
+    let log_path = data_dir.join("daemon.log");
+    let stdout_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let stderr_log = stdout_log.try_clone()?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--home")
+        .arg(data_dir)
+        .args(["daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        NodeError::Ipc(format!(
+            "failed to spawn background gitiverse daemon {}: {err}",
+            exe.display()
+        ))
+    })?;
+
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready_status: Option<DaemonStatus> = None;
+    while Instant::now() < start_deadline {
+        if let Some(st) = query_daemon_status(data_dir).await {
+            ready_status = Some(st);
+            break;
+        }
+        if let Some(exit_status) = child.try_wait()? {
+            let tail = read_log_tail(&log_path, 12);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("\n{tail}")
+            };
+            return Err(NodeError::Ipc(format!(
+                "gitiverse daemon exited early with {exit_status} (see {}){detail}",
+                log_path.display()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut st = ready_status.ok_or_else(|| {
+        NodeError::Ipc(format!(
+            "timed out waiting for background gitiverse daemon socket in {} (see {})",
+            data_dir.display(),
+            log_path.display()
+        ))
+    })?;
+
+    if !cfg.upstream_hubs.is_empty() && st.connected_hubs.is_empty() {
+        let hub_deadline = Instant::now() + Duration::from_millis(2_500);
+        while Instant::now() < hub_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Some(updated) = query_daemon_status(data_dir).await {
+                let connected = !updated.connected_hubs.is_empty();
+                st = updated;
+                if connected {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(st)
+}
+
+async fn ensure_daemon_for_command(
+    data_dir: &Path,
+    no_autostart: bool,
+    json: bool,
+) -> Result<(), NodeError> {
+    if matches!(
+        send_request_home(data_dir, &IpcRequest::Ping).await,
+        Ok(IpcResponse::Ok { .. })
+    ) {
+        return Ok(());
+    }
+    if autostart_disabled(no_autostart) {
+        return Err(NodeError::Ipc(format!(
+            "gitiverse daemon is not running for {}; start it with `gitiverse daemon start --background` or `gitiverse daemon start`",
+            data_dir.display()
+        )));
+    }
+    let _ = spawn_background_daemon(data_dir).await?;
+    if !json {
+        eprintln!("Started gitiverse daemon in background (stop with `gitiverse daemon stop`)");
+    }
+    Ok(())
+}
+
+fn parse_duration_secs(raw: &str) -> Result<u64, NodeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NodeError::InvalidInput(
+            "duration must not be empty (expected e.g. 30m, 12h, 7d, or seconds)".to_owned(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, mult): (&str, u64) = if let Some(v) = lower.strip_suffix('s') {
+        (v, 1)
+    } else if let Some(v) = lower.strip_suffix('m') {
+        (v, 60)
+    } else if let Some(v) = lower.strip_suffix('h') {
+        (v, 3_600)
+    } else if let Some(v) = lower.strip_suffix('d') {
+        (v, 86_400)
+    } else if let Some(v) = lower.strip_suffix('w') {
+        (v, 604_800)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let n: u64 = digits.trim().parse().map_err(|_| {
+        NodeError::InvalidInput(format!(
+            "invalid duration {raw:?}: expected a positive integer followed by s, m, h, d, or w (for example `24h` or `7d`)"
+        ))
+    })?;
+    let total = n.checked_mul(mult).ok_or_else(|| {
+        NodeError::InvalidInput(format!("duration {raw:?} overflows maximum seconds"))
+    })?;
+    if total == 0 {
+        return Err(NodeError::InvalidInput(
+            "duration must be greater than zero seconds".to_owned(),
+        ));
+    }
+    Ok(total)
+}
+
+fn format_duration_human(secs: u64) -> String {
+    if secs >= 604_800 && secs.is_multiple_of(604_800) {
+        format!("{}w", secs / 604_800)
+    } else if secs >= 86_400 && secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 && secs.is_multiple_of(3_600) {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn short_capability_label(capability: &str) -> &str {
+    match capability {
+        CAP_READ => "read-only",
+        CAP_WRITE => "read & write",
+        CAP_MAINTAIN => "maintainer",
+        CAP_CI => "ci",
+        other => other,
     }
 }
 
@@ -1435,7 +1737,10 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn parse_repo_url_or_id(raw: &str) -> Option<(RepoId, Option<String>)> {
     let trimmed = raw.trim();
-    if let Ok(repo_id) = trimmed.parse::<RepoId>() {
+    if let Ok(repo_id) = trimmed
+        .parse::<RepoId>()
+        .or_else(|_| RepoId::from_hex(trimmed))
+    {
         return Some((repo_id, None));
     }
     let rest = strip_prefix_ci(trimmed, "gitiverse://")?;
@@ -1471,20 +1776,282 @@ fn resolve_open_web_url(url: &str, web_listen_addr: &str) -> Result<String, Node
     )))
 }
 
+async fn resolve_git_root(dir: Option<&Path>) -> Result<PathBuf, NodeError> {
+    let mut cmd = tokio::process::Command::new("git");
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    let out = cmd.args(["rev-parse", "--show-toplevel"]).output().await?;
+    if !out.status.success() {
+        return Err(NodeError::InvalidInput(
+            "not inside a Git repository; pass <REPO_ID> or run inside a Git working tree"
+                .to_owned(),
+        ));
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+async fn git_remote_url(repo_root: &Path, remote_name: &str) -> Result<Option<String>, NodeError> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["remote", "get-url", remote_name])
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+}
+
+async fn detect_gitiverse_remotes(
+    repo_root: &Path,
+) -> Result<Vec<(String, RepoId, String)>, NodeError> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["remote", "-v"])
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut found: Vec<(String, RepoId, String)> = Vec::new();
+    for line in stdout.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let url_part = if let Some(u) = rest.strip_suffix(" (fetch)") {
+            u.trim()
+        } else if let Some(u) = rest.strip_suffix(" (push)") {
+            u.trim()
+        } else {
+            rest.trim()
+        };
+        if !url_part.to_ascii_lowercase().starts_with("gitiverse://") {
+            continue;
+        }
+        if let Some((repo_id, _)) = parse_repo_url_or_id(url_part)
+            && !found.iter().any(|(existing_name, existing_id, _)| {
+                existing_name == name && *existing_id == repo_id
+            })
+        {
+            found.push((name.to_owned(), repo_id, url_part.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+fn select_gitiverse_remote<'a>(
+    remotes: &'a [(String, RepoId, String)],
+    preferred_remote: Option<&str>,
+) -> Result<Option<&'a (String, RepoId, String)>, NodeError> {
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    if let Some(pref) = preferred_remote
+        && let Some(matched) = remotes.iter().find(|(name, _, _)| name == pref)
+    {
+        return Ok(Some(matched));
+    }
+    if let Some(matched) = remotes.iter().find(|(name, _, _)| name == "gitiverse") {
+        return Ok(Some(matched));
+    }
+    if let Some(matched) = remotes.iter().find(|(name, _, _)| name == "origin") {
+        return Ok(Some(matched));
+    }
+    let distinct_ids: BTreeSet<RepoId> = remotes.iter().map(|(_, id, _)| *id).collect();
+    if distinct_ids.len() == 1 {
+        return Ok(remotes.first());
+    }
+    let names: Vec<&str> = remotes.iter().map(|(n, _, _)| n.as_str()).collect();
+    Err(NodeError::InvalidInput(format!(
+        "multiple gitiverse remotes found ({}); pass --remote <name> or --repo <repo-id>",
+        names.join(", ")
+    )))
+}
+
+async fn resolve_cwd_repo_id() -> Result<RepoId, NodeError> {
+    let root = resolve_git_root(None).await?;
+    let remotes = detect_gitiverse_remotes(&root).await?;
+    match select_gitiverse_remote(&remotes, None)? {
+        Some((_, id, _)) => Ok(*id),
+        None => Err(NodeError::InvalidInput(
+            "no gitiverse:// remote found in this Git repository; run `gitiverse share` first or pass <REPO_ID> explicitly".to_owned(),
+        )),
+    }
+}
+
+async fn parse_visibility_args(
+    first: &str,
+    visibility: Option<VisibilityArg>,
+) -> Result<(RepoId, VisibilityArg), NodeError> {
+    if let Some(vis) = visibility {
+        let repo_id = first
+            .parse::<RepoId>()
+            .or_else(|_| RepoId::from_hex(first))?;
+        return Ok((repo_id, vis));
+    }
+    let vis = VisibilityArg::from_str(first, true).map_err(|_| {
+        NodeError::InvalidInput(format!(
+            "expected visibility (`public` or `private`) or `<REPO_ID> <VISIBILITY>`, got {first:?}"
+        ))
+    })?;
+    let repo_id = resolve_cwd_repo_id().await?;
+    Ok((repo_id, vis))
+}
+
+async fn parse_maintainer_args(
+    first: &str,
+    second: Option<ActorId>,
+) -> Result<(RepoId, ActorId), NodeError> {
+    if let Some(actor_id) = second {
+        let repo_id = first
+            .parse::<RepoId>()
+            .or_else(|_| RepoId::from_hex(first))?;
+        return Ok((repo_id, actor_id));
+    }
+    let actor_id = first.parse::<ActorId>()?;
+    let repo_id = resolve_cwd_repo_id().await?;
+    Ok((repo_id, actor_id))
+}
+
+async fn current_branch_name(repo_root: &Path) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!branch.is_empty()).then_some(branch)
+}
+
+async fn has_upstream(repo_root: &Path) -> bool {
+    tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .output()
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
+async fn configure_lfs_locksverify_false(repo_root: &Path, repo_hex: &str) {
+    let key = format!("lfs.https://gitiverse///{repo_hex}.git/info/lfs.locksverify");
+    let _ = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--local", &key, "false"])
+        .output()
+        .await;
+}
+
+async fn handle_repo_info(data_dir: &Path, repo_id: RepoId, json: bool) -> Result<(), NodeError> {
+    let payload = call_ipc(data_dir, IpcRequest::RepoInfo { repo_id }, true).await?;
+    if json {
+        print_payload(true, &payload);
+        return Ok(());
+    }
+    let IpcPayload::Repo(r) = payload else {
+        print_payload(false, &payload);
+        return Ok(());
+    };
+    let refs = match call_ipc(
+        data_dir,
+        IpcRequest::RepoRefs {
+            repo_id,
+            sync_if_missing: false,
+            include_cobs: false,
+            peer: None,
+        },
+        true,
+    )
+    .await
+    {
+        Ok(IpcPayload::Refs { refs, .. }) => refs,
+        _ => Default::default(),
+    };
+
+    let bound_remote_name = match resolve_git_root(None).await {
+        Ok(root) => match detect_gitiverse_remotes(&root).await {
+            Ok(rems) => rems
+                .into_iter()
+                .find(|(_, id, _)| *id == r.repo_id)
+                .map(|(n, _, _)| n),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let fetch_target = bound_remote_name
+        .clone()
+        .unwrap_or_else(|| format!("gitiverse://{}", r.repo_id.to_hex()));
+
+    write_stdout_line(&format!("{}  {} ({:?})", r.repo_id, r.name, r.visibility));
+    write_stdout_line(&format!(
+        "  remote:      gitiverse://{}",
+        r.repo_id.to_hex()
+    ));
+    write_stdout_line(&format!("  founder:     {}", r.founder));
+    write_stdout_line(&format!("  maintainers: ({})", r.maintainers.len()));
+    for m in &r.maintainers {
+        write_stdout_line(&format!("    - {m}"));
+    }
+    write_stdout_line(&format!("  quorum:      {}", r.merge_policy.quorum));
+    write_stdout_line(&format!(
+        "  checks:      {:?}",
+        r.merge_policy.required_checks
+    ));
+
+    let mut diverged = Vec::new();
+    for (name, oid) in &refs {
+        if let Some(rest) = name.strip_prefix("refs/peers/")
+            && let Some((_, branch)) = rest.split_once("/heads/")
+        {
+            let local_ref = format!("refs/heads/{branch}");
+            if refs.get(&local_ref) != Some(oid) {
+                diverged.push((name, oid));
+            }
+        }
+    }
+    if !diverged.is_empty() {
+        write_stdout_line("  diverged peer branches:");
+        for (ref_name, oid) in diverged {
+            let short_oid = &oid[..oid.len().min(7)];
+            write_stdout_line(&format!("    - {ref_name} ({short_oid})"));
+            write_stdout_line(&format!(
+                "      merge: git fetch {fetch_target} {ref_name} && git merge FETCH_HEAD"
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<(), NodeError> {
+    let expires_secs = match args.expires.as_deref() {
+        Some(raw) => parse_duration_secs(raw)?,
+        None => args.expires_secs,
+    };
+    ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
+
+    let mut bound_remote: Option<String> = None;
+    let mut remote_url: Option<String> = None;
+    let mut upstream_branch: Option<String> = None;
+    let mut reused_repo = args.repo.is_some();
+
     let repo_id = match args.repo {
         Some(id) => id,
         None => {
-            let root_out = tokio::process::Command::new("git")
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .await?;
-            if !root_out.status.success() {
-                return Err(NodeError::InvalidInput(
+            let repo_root = resolve_git_root(None).await.map_err(|_| {
+                NodeError::InvalidInput(
                     "current directory is not inside a Git repository; pass --repo <repo-id> or run inside a Git working tree".to_owned(),
-                ));
-            }
-            let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
+                )
+            })?;
             let head_out = tokio::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo_root)
@@ -1498,52 +2065,125 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
                 ));
             }
 
-            let name = args
-                .name
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    repo_root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_owned)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| "repo".to_owned());
-
-            let visibility = if args.public {
-                RepoVisibility::Public
+            let remotes = detect_gitiverse_remotes(&repo_root).await?;
+            let explicit_remote = (args.remote != "gitiverse").then_some(args.remote.as_str());
+            let selected_existing = if !args.new {
+                select_gitiverse_remote(&remotes, explicit_remote)?.cloned()
             } else {
-                RepoVisibility::Private
+                None
             };
-            let created = call_ipc(
-                data_dir,
-                IpcRequest::RepoCreate {
-                    name,
-                    description: String::new(),
-                    visibility,
-                    merge_policy: MergePolicy {
-                        quorum: 1,
-                        required_checks: Vec::new(),
-                        require_signed_refs: true,
+
+            if let Some((rem_name, existing_id, existing_url)) = selected_existing {
+                configure_lfs_locksverify_false(&repo_root, &existing_id.to_hex()).await;
+                if let Err(err) = run_git_push(data_dir, &repo_root, &rem_name).await {
+                    let msg = err.to_string();
+                    if msg.contains("non-fast-forward") || msg.contains("rejected") {
+                        return Err(NodeError::Sync(format!(
+                            "{msg} (run `git pull {rem_name}` first to merge updates before sharing)"
+                        )));
+                    }
+                    return Err(err);
+                }
+                reused_repo = true;
+                bound_remote = Some(rem_name);
+                remote_url = Some(existing_url);
+                existing_id
+            } else {
+                if !args.no_remote
+                    && let Some(existing_url) = git_remote_url(&repo_root, &args.remote).await?
+                {
+                    return Err(NodeError::InvalidInput(format!(
+                        "Git remote {:?} already points to {existing_url}; pass --remote <other-name> or --no-remote",
+                        args.remote
+                    )));
+                }
+
+                let name = args
+                    .name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        repo_root
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_owned)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "repo".to_owned());
+
+                let visibility = if args.public {
+                    RepoVisibility::Public
+                } else {
+                    RepoVisibility::Private
+                };
+                let created = call_ipc(
+                    data_dir,
+                    IpcRequest::RepoCreate {
+                        name,
+                        description: String::new(),
+                        visibility,
+                        merge_policy: MergePolicy {
+                            quorum: 1,
+                            required_checks: Vec::new(),
+                            require_signed_refs: true,
+                        },
+                        maintainers: Vec::new(),
                     },
-                    maintainers: Vec::new(),
-                },
-                false,
-            )
-            .await?;
-            let IpcPayload::Repo(st) = created else {
-                return Err(NodeError::Ipc(
-                    "unexpected daemon response to RepoCreate".to_owned(),
-                ));
-            };
-            run_git_push(
-                data_dir,
-                &repo_root,
-                &format!("gitiverse://{}", st.repo_id.to_hex()),
-            )
-            .await?;
-            st.repo_id
+                    false,
+                )
+                .await?;
+                let IpcPayload::Repo(st) = created else {
+                    return Err(NodeError::Ipc(
+                        "unexpected daemon response to RepoCreate".to_owned(),
+                    ));
+                };
+                let url = format!("gitiverse://{}", st.repo_id.to_hex());
+
+                if args.no_remote {
+                    run_git_push(data_dir, &repo_root, &url).await?;
+                } else {
+                    let add_out = tokio::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&repo_root)
+                        .args(["remote", "add", &args.remote, &url])
+                        .output()
+                        .await?;
+                    if !add_out.status.success() {
+                        return Err(NodeError::Sync(format!(
+                            "git remote add {} failed: {}",
+                            args.remote,
+                            String::from_utf8_lossy(&add_out.stderr).trim()
+                        )));
+                    }
+                    configure_lfs_locksverify_false(&repo_root, &st.repo_id.to_hex()).await;
+                    if let Err(err) = run_git_push(data_dir, &repo_root, &args.remote).await {
+                        let _ = tokio::process::Command::new("git")
+                            .arg("-C")
+                            .arg(&repo_root)
+                            .args(["remote", "remove", &args.remote])
+                            .output()
+                            .await;
+                        return Err(err);
+                    }
+                    if let Some(branch) = current_branch_name(&repo_root).await
+                        && !has_upstream(&repo_root).await
+                    {
+                        let target_ref = format!("{}/{branch}", args.remote);
+                        let track_out = tokio::process::Command::new("git")
+                            .arg("-C")
+                            .arg(&repo_root)
+                            .args(["branch", "--set-upstream-to", &target_ref, &branch])
+                            .output()
+                            .await;
+                        if track_out.is_ok_and(|o| o.status.success()) {
+                            upstream_branch = Some(branch);
+                        }
+                    }
+                    bound_remote = Some(args.remote.clone());
+                    remote_url = Some(url);
+                }
+                st.repo_id
+            }
         }
     };
 
@@ -1552,7 +2192,7 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
         IpcRequest::InviteCreate {
             repo_id,
             capability: args.cap.as_verb().to_owned(),
-            expires_secs: args.expires_secs,
+            expires_secs,
             max_uses: args.max_uses,
             delegations_remaining: Some(args.delegations),
             offline_mailbox: !args.no_offline,
@@ -1561,7 +2201,83 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
         false,
     )
     .await?;
-    print_payload(json, &payload);
+    let IpcPayload::InviteCreated(res) = payload else {
+        return Err(NodeError::Ipc(
+            "unexpected daemon response to InviteCreate".to_owned(),
+        ));
+    };
+
+    if json {
+        #[derive(Serialize)]
+        struct ShareInviteOut {
+            #[serde(flatten)]
+            invite: InviteCreateResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remote_name: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remote_url: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            upstream_branch: Option<String>,
+            reused_repo: bool,
+        }
+        #[derive(Serialize)]
+        struct ShareEnvelope {
+            kind: &'static str,
+            data: ShareInviteOut,
+        }
+        let out = ShareEnvelope {
+            kind: "invite_created",
+            data: ShareInviteOut {
+                invite: res,
+                remote_name: bound_remote,
+                remote_url,
+                upstream_branch,
+                reused_repo,
+            },
+        };
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            write_stdout_line(&s);
+        }
+        return Ok(());
+    }
+
+    let uses_label = if res.record.max_uses == 1 {
+        "1 use".to_owned()
+    } else {
+        format!("{} uses", res.record.max_uses)
+    };
+    let cap_label = short_capability_label(&res.record.capability);
+    let dur_label = format_duration_human(res.record.token_ttl_secs);
+    let del_suffix = match res.record.delegations_remaining {
+        Some(n) if n > 0 => format!(", {n} delegation(s)"),
+        _ => String::new(),
+    };
+    let action_verb = if reused_repo {
+        "Shared invite for"
+    } else {
+        "Shared"
+    };
+    write_stdout_line(&format!(
+        "{action_verb} {} ({cap_label}, {uses_label}, expires in {dur_label}{del_suffix})",
+        res.record.repo_id
+    ));
+    if let (Some(rem), Some(url)) = (&bound_remote, &remote_url) {
+        let note = if let Some(branch) = &upstream_branch {
+            format!("tracking {branch}")
+        } else if reused_repo {
+            "existing remote".to_owned()
+        } else {
+            "existing upstream kept".to_owned()
+        };
+        write_stdout_line(&format!("  remote: {rem} ({url}) [{note}]"));
+    }
+    write_stdout_line(&format!("  send:   {}", res.https_launcher_url));
+    write_stdout_line(&format!("  or CLI: gitiverse join '{}'", res.uri));
+    if args.verbose {
+        write_stdout_line(&format!("  invite_id:      {}", res.record.invite_id_hex));
+        write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
+        write_stdout_line(&format!("  uri:            {}", res.uri));
+    }
     Ok(())
 }
 
@@ -1570,8 +2286,10 @@ async fn redeem_and_maybe_clone(
     link: String,
     dest: Option<PathBuf>,
     no_clone: bool,
+    no_autostart: bool,
     json: bool,
 ) -> Result<(), NodeError> {
+    ensure_daemon_for_command(data_dir, no_autostart, json).await?;
     let payload = call_ipc(data_dir, IpcRequest::InviteRedeem { link }, false).await?;
     let IpcPayload::InviteRedeemed(res) = payload else {
         return Err(NodeError::Ipc(
@@ -1587,6 +2305,7 @@ async fn redeem_and_maybe_clone(
         });
         let remote_url = format!("gitiverse://{}", res.repo.repo_id.to_hex());
         run_git_clone(data_dir, &remote_url, &dir).await?;
+        configure_lfs_locksverify_false(&dir, &res.repo.repo_id.to_hex()).await;
         Some(dir)
     };
 
@@ -1608,19 +2327,23 @@ async fn redeem_and_maybe_clone(
         dest: dest_dir,
     };
     print_result(json, &out, || {
-        println!(
+        write_stdout_line(&format!(
             "Joined repository {} ({}) via {}",
             out.repo_name, out.repo_id, out.redeemed_via
-        );
-        println!("  peer:       {}", out.peer_actor);
-        println!("  capability: {}", out.capability);
+        ));
+        write_stdout_line(&format!("  peer:       {}", out.peer_actor));
+        write_stdout_line(&format!("  capability: {}", out.capability));
         if let Some(d) = &out.dest {
-            println!("  cloned_to:  {}", d.display());
+            write_stdout_line(&format!("  cloned_to:  {}", d.display()));
+            write_stdout_line(&format!(
+                "  next:       cd {} && git pull / git push",
+                d.display()
+            ));
         } else {
-            println!(
+            write_stdout_line(&format!(
                 "  clone:      git clone gitiverse://{}",
                 out.repo_id.to_hex()
-            );
+            ));
         }
     });
     Ok(())
@@ -1631,9 +2354,11 @@ async fn handle_clone(
     target: String,
     dest: Option<PathBuf>,
     peer: Option<String>,
+    no_autostart: bool,
     json: bool,
 ) -> Result<(), NodeError> {
     if let Some((repo_id, url_peer)) = parse_repo_url_or_id(&target) {
+        ensure_daemon_for_command(data_dir, no_autostart, json).await?;
         let effective_peer = peer.or(url_peer);
         let mut target_actor: Option<ActorId> = None;
         if let Some(ref peer_spec) = effective_peer {
@@ -1728,7 +2453,7 @@ async fn handle_clone(
     }
 
     if InvitePayload::parse_any_link(&target).is_ok() {
-        return redeem_and_maybe_clone(data_dir, target, dest, false, json).await;
+        return redeem_and_maybe_clone(data_dir, target, dest, false, no_autostart, json).await;
     }
 
     Err(NodeError::InvalidInput(format!(
@@ -1737,6 +2462,10 @@ async fn handle_clone(
 }
 
 async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), NodeError> {
+    if InvitePayload::parse_any_link(&args.url).is_ok() || parse_repo_url_or_id(&args.url).is_some()
+    {
+        ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
+    }
     let status = call_ipc(data_dir, IpcRequest::Status, false).await.ok();
     let web_addr = match status {
         Some(IpcPayload::Status(st)) => st.web_listen_addr,
@@ -1880,10 +2609,23 @@ async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), 
     )))
 }
 
+fn write_line_to<W: Write>(writer: &mut W, line: &str) -> std::io::Result<()> {
+    match writeln!(writer, "{line}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_stdout_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = write_line_to(&mut out, line);
+}
+
 fn print_result<T: Serialize, F: FnOnce()>(json: bool, value: &T, human: F) {
     if json {
         if let Ok(s) = serde_json::to_string_pretty(value) {
-            println!("{s}");
+            write_stdout_line(&s);
         }
     } else {
         human();
@@ -1893,71 +2635,85 @@ fn print_result<T: Serialize, F: FnOnce()>(json: bool, value: &T, human: F) {
 fn print_payload(json: bool, payload: &IpcPayload) {
     if json {
         if let Ok(s) = serde_json::to_string_pretty(payload) {
-            println!("{s}");
+            write_stdout_line(&s);
         }
         return;
     }
 
     match payload {
-        IpcPayload::Pong => println!("pong"),
-        IpcPayload::ShuttingDown => println!("Daemon shutting down"),
+        IpcPayload::Pong => write_stdout_line("pong"),
+        IpcPayload::ShuttingDown => write_stdout_line("Daemon shutting down"),
         IpcPayload::Status(st) => {
-            println!("Actor:      {}", st.actor_id);
-            println!("Listen:     {}", st.listen_addrs.join(", "));
+            write_stdout_line(&format!("Actor:      {}", st.actor_id));
+            write_stdout_line(&format!("Listen:     {}", st.listen_addrs.join(", ")));
             if let Some(web) = &st.web_listen_addr {
-                println!("Web UI:     http://{web}/");
+                write_stdout_line(&format!("Web UI:     http://{web}/"));
             }
-            println!("Relay hub:  {}", st.relay_hub_enabled);
-            println!("Peers:      {} direct", st.direct_peer_count);
-            println!("Hubs:       {}", st.connected_hubs.join(", "));
-            println!("Repos:      {}", st.repo_count);
-            println!("Socket:     {}", st.socket_path.display());
+            write_stdout_line(&format!("Relay hub:  {}", st.relay_hub_enabled));
+            write_stdout_line(&format!("Peers:      {} direct", st.direct_peer_count));
+            write_stdout_line(&format!("Hubs:       {}", st.connected_hubs.join(", ")));
+            write_stdout_line(&format!("Repos:      {}", st.repo_count));
+            write_stdout_line(&format!("Socket:     {}", st.socket_path.display()));
         }
         IpcPayload::Identity(id) => {
-            println!("ActorId:    {}", id.actor_id);
-            println!("Alg:        {}", id.algorithm);
-            println!("PublicKey:  {}", id.public_key_hex);
-            println!("DataDir:    {}", id.data_dir.display());
+            write_stdout_line(&format!("ActorId:    {}", id.actor_id));
+            write_stdout_line(&format!("Alg:        {}", id.algorithm));
+            write_stdout_line(&format!("PublicKey:  {}", id.public_key_hex));
+            write_stdout_line(&format!("DataDir:    {}", id.data_dir.display()));
         }
         IpcPayload::Peers(list) => {
             for p in list {
-                println!(
+                write_stdout_line(&format!(
                     "{} [{}] {:?}",
                     p.actor_id,
                     p.label.as_deref().unwrap_or("-"),
                     p.addresses
-                );
+                ));
             }
         }
-        IpcPayload::PeerAdded(p) => println!("Added peer {}", p.actor_id),
-        IpcPayload::PeerConnected { actor_id } => println!("Connected to {actor_id}"),
+        IpcPayload::PeerAdded(p) => write_stdout_line(&format!("Added peer {}", p.actor_id)),
+        IpcPayload::PeerConnected { actor_id } => {
+            write_stdout_line(&format!("Connected to {actor_id}"))
+        }
         IpcPayload::Repo(r) => {
-            println!("{}  {} ({:?})", r.repo_id, r.name, r.visibility);
-            println!("  founder:     {}", r.founder);
-            println!("  maintainers: {}", r.maintainers.len());
-            println!("  quorum:      {}", r.merge_policy.quorum);
-            println!("  checks:      {:?}", r.merge_policy.required_checks);
+            write_stdout_line(&format!("{}  {} ({:?})", r.repo_id, r.name, r.visibility));
+            write_stdout_line(&format!("  founder:     {}", r.founder));
+            write_stdout_line(&format!("  maintainers: ({})", r.maintainers.len()));
+            for m in &r.maintainers {
+                write_stdout_line(&format!("    - {m}"));
+            }
+            write_stdout_line(&format!("  quorum:      {}", r.merge_policy.quorum));
+            write_stdout_line(&format!(
+                "  checks:      {:?}",
+                r.merge_policy.required_checks
+            ));
         }
         IpcPayload::Repos(list) => {
             for r in list {
-                println!("{}  {} ({:?})", r.repo_id, r.name, r.visibility);
+                write_stdout_line(&format!("{}  {} ({:?})", r.repo_id, r.name, r.visibility));
             }
         }
         IpcPayload::Refs { refs, .. } => {
             for (name, oid) in refs {
-                println!("{oid} {name}");
+                write_stdout_line(&format!("{oid} {name}"));
             }
         }
-        IpcPayload::Pack { refs, .. } => println!("Pack built ({} refs)", refs.len()),
+        IpcPayload::Pack { refs, .. } => {
+            write_stdout_line(&format!("Pack built ({} refs)", refs.len()))
+        }
         IpcPayload::PushResult { accepted_refs, .. } => {
-            println!("Pushed {} refs: {:?}", accepted_refs.len(), accepted_refs);
+            write_stdout_line(&format!(
+                "Pushed {} refs: {:?}",
+                accepted_refs.len(),
+                accepted_refs
+            ));
         }
         IpcPayload::TokenMinted {
             token_id_hex,
             token_cbor_hex,
         } => {
-            println!("token_id: {token_id_hex}");
-            println!("token:    {token_cbor_hex}");
+            write_stdout_line(&format!("token_id: {token_id_hex}"));
+            write_stdout_line(&format!("token:    {token_cbor_hex}"));
         }
         IpcPayload::TokenVerified {
             valid,
@@ -1967,50 +2723,50 @@ fn print_payload(json: bool, payload: &IpcPayload) {
             root_issuer,
             expires,
         } => {
-            println!("valid: {valid}");
+            write_stdout_line(&format!("valid: {valid}"));
             if let Some(r) = reason {
-                println!("reason: {r}");
+                write_stdout_line(&format!("reason: {r}"));
             }
             if let Some(c) = capability {
-                println!("capability: {c}");
+                write_stdout_line(&format!("capability: {c}"));
             }
             if let Some(b) = bearer {
-                println!("bearer: {b}");
+                write_stdout_line(&format!("bearer: {b}"));
             }
             if let Some(ri) = root_issuer {
-                println!("root_issuer: {ri}");
+                write_stdout_line(&format!("root_issuer: {ri}"));
             }
             if let Some(e) = expires {
-                println!("expires: {e}");
+                write_stdout_line(&format!("expires: {e}"));
             }
         }
         IpcPayload::TokenRevoked { token_id_hex } => {
-            println!("Revoked token {token_id_hex}");
+            write_stdout_line(&format!("Revoked token {token_id_hex}"));
         }
         IpcPayload::Tokens(list) => {
             for t in list {
-                println!(
+                write_stdout_line(&format!(
                     "{}  {}  bearer={}  expires={}",
                     t.token_id_hex, t.capability, t.bearer, t.expires
-                );
+                ));
             }
         }
         IpcPayload::InviteCreated(res) => {
-            println!("Created magic link for {}", res.record.repo_id);
-            println!("  invite_id:      {}", res.record.invite_id_hex);
-            println!("  capability:     {}", res.record.capability);
-            println!("  max_uses:       {}", res.record.max_uses);
-            println!("  https_link:     {}", res.https_launcher_url);
-            println!("  uri:            {}", res.uri);
-            println!("  local_web_link: {}", res.local_web_url);
-            println!("  cli_command:    gitiverse join '{}'", res.uri);
+            write_stdout_line(&format!("Created magic link for {}", res.record.repo_id));
+            write_stdout_line(&format!("  invite_id:      {}", res.record.invite_id_hex));
+            write_stdout_line(&format!("  capability:     {}", res.record.capability));
+            write_stdout_line(&format!("  max_uses:       {}", res.record.max_uses));
+            write_stdout_line(&format!("  https_link:     {}", res.https_launcher_url));
+            write_stdout_line(&format!("  uri:            {}", res.uri));
+            write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
+            write_stdout_line(&format!("  cli_command:    gitiverse join '{}'", res.uri));
         }
         IpcPayload::Invites(list) => {
             if list.is_empty() {
-                println!("No invitations issued");
+                write_stdout_line("No invitations issued");
             } else {
                 for inv in list {
-                    println!(
+                    write_stdout_line(&format!(
                         "{}  repo={}  cap={}  uses={}/{}  revoked={}",
                         inv.invite_id_hex,
                         inv.repo_id,
@@ -2018,67 +2774,70 @@ fn print_payload(json: bool, payload: &IpcPayload) {
                         inv.uses,
                         inv.max_uses,
                         inv.revoked
-                    );
+                    ));
                 }
             }
         }
         IpcPayload::InviteRevoked(rec) => {
-            println!(
+            write_stdout_line(&format!(
                 "Revoked invite {} (repo={})",
                 rec.invite_id_hex, rec.repo_id
-            );
+            ));
         }
         IpcPayload::InviteRedeemed(res) => {
-            println!(
+            write_stdout_line(&format!(
                 "Joined {} ({}) from {} via {} [capability: {}]",
                 res.repo.name, res.repo.repo_id, res.peer_actor, res.redeemed_via, res.capability
-            );
+            ));
         }
         IpcPayload::Issue(i) => {
-            println!("{} [{:?}] {}", i.id, i.status, i.title);
-            println!("  author: {}", i.author);
-            println!("  labels: {:?}", i.labels);
+            write_stdout_line(&format!("{} [{:?}] {}", i.id, i.status, i.title));
+            write_stdout_line(&format!("  author: {}", i.author));
+            write_stdout_line(&format!("  labels: {:?}", i.labels));
             for c in &i.comments {
-                println!("  comment {} ({}): {}", c.id, c.author, c.body);
+                write_stdout_line(&format!("  comment {} ({}): {}", c.id, c.author, c.body));
             }
         }
         IpcPayload::Issues(list) => {
             for i in list {
-                println!("{} [{:?}] {}", i.id, i.status, i.title);
+                write_stdout_line(&format!("{} [{:?}] {}", i.id, i.status, i.title));
             }
         }
         IpcPayload::Pr(p) => {
-            println!("{} [{:?}] {}", p.id, p.status, p.title);
-            println!("  {} <- {}", p.base_ref, p.head_commit);
-            println!(
+            write_stdout_line(&format!("{} [{:?}] {}", p.id, p.status, p.title));
+            write_stdout_line(&format!("  {} <- {}", p.base_ref, p.head_commit));
+            write_stdout_line(&format!(
                 "  reviews: {} verdicts, {} comments",
                 p.all_verdicts.len(),
                 p.review_comments.len()
-            );
+            ));
         }
         IpcPayload::Prs(list) => {
             for p in list {
-                println!("{} [{:?}] {}", p.id, p.status, p.title);
+                write_stdout_line(&format!("{} [{:?}] {}", p.id, p.status, p.title));
             }
         }
         IpcPayload::Checks(list) => {
             for a in list {
-                println!("{} [{:?}] runner={}", a.job_name, a.status, a.runner_id);
+                write_stdout_line(&format!(
+                    "{} [{:?}] runner={}",
+                    a.job_name, a.status, a.runner_id
+                ));
             }
         }
         IpcPayload::ChecksExecuted(list) => {
             for r in list {
-                println!(
+                write_stdout_line(&format!(
                     "{} [{:?}] exit={:?} timed_out={}",
                     r.job_name, r.status, r.exit_code, r.timed_out
-                );
+                ));
             }
         }
         IpcPayload::CheckAttested(a) => {
-            println!(
+            write_stdout_line(&format!(
                 "Attested {} [{:?}] for {}",
                 a.job_name, a.status, a.commit_oid
-            );
+            ));
         }
     }
 }
@@ -2268,5 +3027,157 @@ mod tests {
         let hex_repo_url = format!("gitiverse://{}", repo_id.to_hex());
         let resolved_hex_repo = resolve_open_web_url(&hex_repo_url, "127.0.0.1:9420").unwrap();
         assert_eq!(resolved_hex_repo, resolved_repo);
+        assert_eq!(
+            parse_repo_url_or_id(&repo_id.to_hex()),
+            Some((repo_id, None))
+        );
+    }
+
+    #[test]
+    fn duration_parsing_and_formatting_cover_valid_and_invalid_inputs() {
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_duration_secs("2w").unwrap(), 1_209_600);
+        assert_eq!(parse_duration_secs("3600").unwrap(), 3_600);
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("0h").is_err());
+        assert!(parse_duration_secs("abc").is_err());
+        assert!(parse_duration_secs("99999999999999999w").is_err());
+
+        assert_eq!(format_duration_human(45), "45s");
+        assert_eq!(format_duration_human(1800), "30m");
+        assert_eq!(format_duration_human(43_200), "12h");
+        assert_eq!(format_duration_human(86_400), "1d");
+        assert_eq!(format_duration_human(604_800), "1w");
+    }
+
+    #[test]
+    fn share_remote_selection_prefers_gitiverse_then_origin_and_flags_ambiguity() {
+        let r1 = RepoId::from_bytes([0x11; 32]);
+        let r2 = RepoId::from_bytes([0x22; 32]);
+        let remotes = vec![
+            (
+                "origin".to_owned(),
+                r1,
+                format!("gitiverse://{}", r1.to_hex()),
+            ),
+            (
+                "gitiverse".to_owned(),
+                r2,
+                format!("gitiverse://{}", r2.to_hex()),
+            ),
+        ];
+        assert_eq!(
+            select_gitiverse_remote(&remotes, None).unwrap().unwrap().0,
+            "gitiverse"
+        );
+        assert_eq!(
+            select_gitiverse_remote(&remotes, Some("origin"))
+                .unwrap()
+                .unwrap()
+                .0,
+            "origin"
+        );
+
+        let dual_custom = vec![
+            (
+                "alpha".to_owned(),
+                r1,
+                format!("gitiverse://{}", r1.to_hex()),
+            ),
+            (
+                "beta".to_owned(),
+                r2,
+                format!("gitiverse://{}", r2.to_hex()),
+            ),
+        ];
+        assert!(select_gitiverse_remote(&dual_custom, None).is_err());
+        assert_eq!(
+            select_gitiverse_remote(&dual_custom, Some("beta"))
+                .unwrap()
+                .unwrap()
+                .1,
+            r2
+        );
+    }
+
+    #[test]
+    fn write_line_to_ignores_broken_pipe_cleanly() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = BrokenPipeWriter;
+        assert!(write_line_to(&mut w, "hello").is_ok());
+    }
+
+    #[test]
+    fn cli_parses_expires_background_and_cwd_optional_repo_subcommands() {
+        let share_exp =
+            Cli::try_parse_from(["gitiverse", "share", "--cap", "write", "--expires", "7d"])
+                .unwrap();
+        match share_exp.command {
+            Command::Share(args) => {
+                assert_eq!(args.expires.as_deref(), Some("7d"));
+                assert_eq!(args.remote, "gitiverse");
+            }
+            _ => panic!("expected share"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "gitiverse",
+                "share",
+                "--expires",
+                "1h",
+                "--expires-secs",
+                "60",
+            ])
+            .is_err()
+        );
+
+        let daemon_bg = Cli::try_parse_from(["gitiverse", "daemon", "start", "-d"]).unwrap();
+        assert!(matches!(
+            daemon_bg.command,
+            Command::Daemon(DaemonArgs {
+                action: Some(DaemonSubcommand::Start { background: true })
+            })
+        ));
+
+        let info_cwd = Cli::try_parse_from(["gitiverse", "repo", "info"]).unwrap();
+        assert!(matches!(
+            info_cwd.command,
+            Command::Repo(RepoArgs {
+                action: RepoSubcommand::Info { repo_id: None }
+            })
+        ));
+
+        let vis_cwd = Cli::try_parse_from(["gitiverse", "repo", "visibility", "private"]).unwrap();
+        assert!(matches!(
+            vis_cwd.command,
+            Command::Repo(RepoArgs {
+                action: RepoSubcommand::Visibility { .. }
+            })
+        ));
+
+        let actor_hex = ActorId::from_bytes([0xaa; 32]).to_string();
+        let maint_cwd =
+            Cli::try_parse_from(["gitiverse", "repo", "maintainer", "add", &actor_hex]).unwrap();
+        assert!(matches!(
+            maint_cwd.command,
+            Command::Repo(RepoArgs {
+                action: RepoSubcommand::Maintainer(_)
+            })
+        ));
     }
 }
