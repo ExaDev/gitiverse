@@ -404,6 +404,31 @@ async fn maintainer_handoff_and_bidirectional_ac_collab_with_b_offline() {
         Some(a_div.as_str())
     );
 
+    // A merges C's diverged tip into main and pushes with old_oid=a_div while C is on c_div; C must fast-forward immediately without restarting.
+    let _ = run_git(
+        &work_a,
+        &[
+            "fetch",
+            node_a.runtime.repos.git_dir(&repo_id).to_str().unwrap(),
+            &peer_c_ref,
+        ],
+    );
+    let _ = run_git(&work_a, &["merge", "--no-edit", "FETCH_HEAD"]);
+    let a_merged = Oid::parse(&run_git(&work_a, &["rev-parse", "HEAD"])).unwrap();
+    let pack_merged = pack_for(&work_a, &a_merged, std::slice::from_ref(&v1)).await;
+    ipc_push(
+        &node_a.socket_path,
+        repo_id,
+        &pack_merged,
+        "refs/heads/main",
+        Some(&a_div),
+        &a_merged,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_ref(&node_c.runtime, &repo_id, "refs/heads/main", &a_merged).await;
+
     // Verify A pushes a new branch to C without holding any stored token (`AccessGrant::Authority` on C).
     assert!(node_a.runtime.tokens.list().await.unwrap().is_empty());
     ipc_push(
@@ -618,6 +643,22 @@ async fn delegated_non_maintainer_handoff_anti_escalation_and_revocation() {
         "v3 revoked",
     );
     let pack_c3 = pack_for(&work_c, &c_v3, std::slice::from_ref(&c_v2)).await;
+    assert!(
+        matches!(
+            ipc_push(
+                &node_c.socket_path,
+                repo_id,
+                &pack_c3,
+                "refs/heads/main",
+                Some(&c_v2),
+                &c_v3,
+                None,
+            )
+            .await,
+            Err(NodeError::AccessDenied(msg)) if msg.contains("denied")
+        ),
+        "revoked local writer must be denied on peer-agnostic RepoPushPack before mutating local refs"
+    );
     let route_ca = node_c
         .runtime
         .resolve_route(&node_a.actor_id)
@@ -870,5 +911,110 @@ async fn offline_encrypted_private_hub_sync_and_background_gossip() {
         "private repo_id leaked in plaintext into hub storage"
     );
 
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_repo_does_not_swallow_relayed_error_when_mailbox_is_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub_dir = tmp.path().join("hub");
+    let dir_a = tmp.path().join("node-a");
+    let dir_b = tmp.path().join("node-b");
+    let work_a = tmp.path().join("work-a");
+
+    let mut hub_cfg = base_node_config(&hub_dir);
+    hub_cfg.enable_relay_hub = true;
+    let hub = NodeDaemon::start(hub_cfg).await.unwrap();
+
+    let mut cfg_a = base_node_config(&dir_a);
+    cfg_a.upstream_hubs = vec![hub.listen_addr.clone()];
+    let mut cfg_b = base_node_config(&dir_b);
+    cfg_b.upstream_hubs = vec![hub.listen_addr.clone()];
+
+    let node_a = NodeDaemon::start(cfg_a).await.unwrap();
+    let node_b = NodeDaemon::start(cfg_b).await.unwrap();
+    wait_for_relayed_route(&node_b.runtime, &node_a.actor_id).await;
+
+    let created = node_a
+        .runtime
+        .repos
+        .create_repo(
+            "stale-mailbox-error".to_owned(),
+            String::new(),
+            RepoVisibility::Private,
+            MergePolicy {
+                quorum: 1,
+                required_checks: Vec::new(),
+                require_signed_refs: true,
+            },
+            vec![node_b.actor_id],
+        )
+        .await
+        .unwrap();
+    let repo_id = created.repo_id;
+
+    init_work_dir(&work_a, "Alice");
+    let v1 = commit_file(&work_a, "Alice", "f.txt", "v1\n", "v1");
+    let p1 = pack_for(&work_a, &v1, &[]).await;
+    ipc_push(
+        &node_a.socket_path,
+        repo_id,
+        &p1,
+        "refs/heads/main",
+        None,
+        &v1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // B joins and syncs via mailbox so A's mailbox sequence is already > 0 locally on B.
+    let inv = node_a
+        .runtime
+        .create_invite(repo_id, CAP_WRITE, 3_600, 1, Some(0), true, None)
+        .await
+        .unwrap();
+    let _ = node_b
+        .runtime
+        .redeem_invite(&InvitePayload::parse_any_link(&inv.uri).unwrap())
+        .await
+        .unwrap();
+    let _ = node_b
+        .runtime
+        .sync_repo(repo_id, Some(node_a.actor_id), None)
+        .await
+        .unwrap();
+
+    // Now B creates repo_2 locally while A stays online on the relay.
+    // A has no repo_2 and no new mailbox entries beyond repo_1's seq > 0, so relayed sync_repo(repo_2, Some(A)) must return Err instead of swallowing it.
+    let created_2 = node_b
+        .runtime
+        .repos
+        .create_repo(
+            "local-only-repo".to_owned(),
+            String::new(),
+            RepoVisibility::Private,
+            MergePolicy {
+                quorum: 1,
+                required_checks: Vec::new(),
+                require_signed_refs: true,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let repo_id_2 = created_2.repo_id;
+
+    let relayed_err = node_b
+        .runtime
+        .sync_repo(repo_id_2, Some(node_a.actor_id), None)
+        .await;
+    assert!(
+        relayed_err.is_err(),
+        "stale mailbox with unchanged seq must not swallow relayed sync_from_route error: {relayed_err:?}"
+    );
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
     hub.shutdown().await;
 }

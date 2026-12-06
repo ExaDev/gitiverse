@@ -598,9 +598,11 @@ impl RepoStore {
                         }
                     }
                 }
-                let mut tracker = self.tracker.write().await;
-                tracker
-                    .verify_and_accept(&*self.identity, Some(repo_id), sr.clone())
+                let last_seq = {
+                    let tracker = self.tracker.read().await;
+                    tracker.last_seq(repo_id, &sr.signer)
+                };
+                sr.verify_monotonic(&*self.identity, Some(repo_id), last_seq)
                     .await?;
                 Some(sr)
             }
@@ -617,6 +619,12 @@ impl RepoStore {
         let git_dir = self.git_dir(repo_id);
         let updated = quarantine_ingest(&git_dir, pack_bytes, updates).await?;
         if let Some(ref sr) = verified_sr {
+            {
+                let mut tracker = self.tracker.write().await;
+                tracker
+                    .verify_and_accept(&*self.identity, Some(repo_id), sr.clone())
+                    .await?;
+            }
             let bytes = wire_mesh_wire::to_vec(sr);
             self.storage
                 .set(
@@ -1956,4 +1964,180 @@ async fn checkout_commit_to_dir(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{load_revocation_store, open_fs_storage};
+    use wire_mesh_core::adapters::{NodeIdentity, SystemClock};
+
+    fn run_git_sync(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn ingest_pack_and_refs_cas_failure_does_not_poison_signed_ref_tracker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+        std::fs::create_dir_all(&data_a).unwrap();
+        std::fs::create_dir_all(&data_b).unwrap();
+
+        let id_a = Arc::new(NodeIdentity::generate_ed25519());
+        let id_b = Arc::new(NodeIdentity::generate_ed25519());
+        let clock = Arc::new(SystemClock);
+        let storage_a = open_fs_storage(&data_a);
+        let storage_b = open_fs_storage(&data_b);
+        let store_a = RepoStore::load(data_a.clone(), storage_a, id_a.clone(), clock.clone())
+            .await
+            .unwrap();
+        let rev_b = load_revocation_store(storage_b.clone(), &*id_b)
+            .await
+            .unwrap();
+        let store_b = RepoStore::load(data_b.clone(), storage_b, id_b.clone(), clock.clone())
+            .await
+            .unwrap();
+
+        let created = store_a
+            .create_repo(
+                "cas-poison-test".to_owned(),
+                String::new(),
+                RepoVisibility::Private,
+                MergePolicy {
+                    quorum: 1,
+                    required_checks: Vec::new(),
+                    require_signed_refs: true,
+                },
+                vec![ActorId(*id_b.device_id())],
+            )
+            .await
+            .unwrap();
+        let repo_id = created.repo_id;
+        let manifest = store_a.load_manifest(&repo_id).await.unwrap().unwrap();
+        let _ = store_b.admit_manifest(manifest).await.unwrap();
+
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git_sync(&work, &["init", "-b", "main"]);
+        run_git_sync(&work, &["config", "user.name", "Test"]);
+        run_git_sync(&work, &["config", "user.email", "test@example.com"]);
+        std::fs::write(work.join("f.txt"), "v1\n").unwrap();
+        run_git_sync(&work, &["add", "f.txt"]);
+        run_git_sync(&work, &["commit", "-m", "v1"]);
+        let c1 = Oid::parse(&run_git_sync(&work, &["rev-parse", "HEAD"])).unwrap();
+        let p1 = build_pack(&work, std::slice::from_ref(&c1), &[])
+            .await
+            .unwrap();
+
+        let (_, sr1) = store_a
+            .push_local(
+                &repo_id,
+                &p1,
+                &[RefUpdateSpec {
+                    ref_name: "refs/heads/main".to_owned(),
+                    expected_old_oid: None,
+                    new_oid: Some(c1.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store_b
+                .apply_replicated_refs(&repo_id, &p1, sr1, &*rev_b)
+                .await
+                .unwrap()
+        );
+
+        // Diverged branches: A makes c_a, B makes c_b from c1; A merges -> c_merge (seq=2 on A).
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        run_git_sync(&work, &["add", "a.txt"]);
+        run_git_sync(&work, &["commit", "-m", "a"]);
+        let c_a = Oid::parse(&run_git_sync(&work, &["rev-parse", "HEAD"])).unwrap();
+
+        run_git_sync(&work, &["checkout", "-b", "b-branch", c1.as_str()]);
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        run_git_sync(&work, &["add", "b.txt"]);
+        run_git_sync(&work, &["commit", "-m", "b"]);
+        let c_b = Oid::parse(&run_git_sync(&work, &["rev-parse", "HEAD"])).unwrap();
+        let pb = build_pack(&work, std::slice::from_ref(&c_b), std::slice::from_ref(&c1))
+            .await
+            .unwrap();
+        let _ = store_b
+            .push_local(
+                &repo_id,
+                &pb,
+                &[RefUpdateSpec {
+                    ref_name: "refs/heads/main".to_owned(),
+                    expected_old_oid: Some(c1.clone()),
+                    new_oid: Some(c_b.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+
+        run_git_sync(&work, &["checkout", "main"]);
+        run_git_sync(&work, &["merge", "--no-edit", "b-branch"]);
+        let c_merge = Oid::parse(&run_git_sync(&work, &["rev-parse", "HEAD"])).unwrap();
+        let p_merge = build_pack(
+            &work,
+            std::slice::from_ref(&c_merge),
+            std::slice::from_ref(&c1),
+        )
+        .await
+        .unwrap();
+        let (_, sr_merge) = store_a
+            .push_local(
+                &repo_id,
+                &p_merge,
+                &[RefUpdateSpec {
+                    ref_name: "refs/heads/main".to_owned(),
+                    expected_old_oid: Some(c1.clone()),
+                    new_oid: Some(c_merge.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Simulate strict CAS ingest with expected_old_oid=c_a failing against B's c_b.
+        let cas_err = store_b
+            .ingest_pack_and_refs(
+                &repo_id,
+                &p_merge,
+                &[RefUpdateSpec {
+                    ref_name: "refs/heads/main".to_owned(),
+                    expected_old_oid: Some(c_a),
+                    new_oid: Some(c_merge.clone()),
+                }],
+                Some(sr_merge.clone()),
+                Some(ActorId(*id_a.device_id())),
+            )
+            .await;
+        assert!(cas_err.is_err(), "stale CAS update must fail");
+
+        // The failed CAS must not advance store_b's watermark, so apply_replicated_refs accepts sr_merge cleanly.
+        assert!(
+            store_b
+                .apply_replicated_refs(&repo_id, &p_merge, sr_merge, &*rev_b)
+                .await
+                .unwrap()
+        );
+        let refs_b = store_b.list_refs(&repo_id, None).await.unwrap();
+        assert_eq!(
+            refs_b.get("refs/heads/main").map(String::as_str),
+            Some(c_merge.as_str())
+        );
+    }
 }
