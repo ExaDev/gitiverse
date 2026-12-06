@@ -57,37 +57,50 @@ cargo install --locked --path crates/gitiverse
 
 ## Quick Start
 
-Start the node daemon with zero prior setup (`gitiverse daemon start` runs in the foreground, automatically generates an identity under `$GITIVERSE_HOME` or `~/.local/share/gitiverse`, writes default configuration on first run, listens for mTLS peers on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, enables Tailscale and LAN discovery automatically when available, and starts the local Web UI on `http://127.0.0.1:9420/`):
+Commands that talk to a local node (`gitiverse share`, `gitiverse join`, `gitiverse clone`, and `gitiverse open`) automatically start the local daemon in the background on first run if one is not already listening (pass `--no-autostart` or set `GITIVERSE_NO_AUTOSTART=1` to require an already-running daemon). On first run, it automatically generates an identity under `$GITIVERSE_HOME` or `~/.local/share/gitiverse`, writes default configuration, listens for mTLS peers on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, enables Tailscale and LAN discovery automatically when available, and starts the local Web UI on `http://127.0.0.1:9420/`.
+
+You can also start the daemon explicitly in the background (`--background` / `-d`), in the foreground, or via Homebrew services, then inspect or stop it at any time:
 
 ```sh
+gitiverse daemon start --background
+# Or run in foreground:
 gitiverse daemon start
+# Inspect or stop:
+gitiverse daemon status
+gitiverse daemon stop
 ```
 
-Open a second terminal for CLI commands (or run `gitiverse daemon start` via `brew services start exadev/gitiverse/gitiverse`), and use `gitiverse daemon status` or `gitiverse daemon stop` to inspect or stop the running daemon.
-
-To write a non-default configuration before running `gitiverse daemon start`, initialise explicitly with `gitiverse init` (supports `--listen`, `--web-listen`, `--no-web`, `--no-hub`, `--no-tailscale`, `--no-lan`, and `--hub <addr>`). LAN discovery binds UDP `0.0.0.0:47777` by default, so when running multiple daemons on the same machine pass `--no-lan` alongside distinct `--listen` and `--web-listen` (or `--no-web`) options; add `--no-hub` for fast local-only testing without connecting to `wss://mesh.exadev.io/`:
+To write a non-default configuration before starting the daemon, initialise explicitly with `gitiverse init` (supports `--listen`, `--ws-listen`, `--web-listen`, `--no-web`, `--relay-hub`, `--no-hub`, `--no-tailscale`, `--no-lan`, `--ci`, `--ci-allow-local`, `--force`, and `--hub <addr>`). Note that each `gitiverse init` invocation resets unspecified flags back to their defaults unless already customised in config, so pick one configuration style per `$GITIVERSE_HOME`. LAN discovery binds UDP `0.0.0.0:47777` by default, so when running multiple daemons on the same machine pass `--no-lan` alongside distinct `--listen` and `--web-listen` (or `--no-web`) options; add `--no-hub` for fast local-only testing without connecting to `wss://mesh.exadev.io/`:
 
 ```sh
+# Local-only test configuration (no hub, no LAN broadcast, no Web UI):
 gitiverse init --no-hub --no-tailscale --no-web --no-lan --listen 127.0.0.1:9418
+
+# Or configure a custom relay hub in a separate/fresh $GITIVERSE_HOME:
 gitiverse init --hub wss://hub.example.com/
-gitiverse daemon start
+gitiverse daemon start --background
 ```
 
 ### Share a Private Repository in One Command
 
-With a daemon running, run `gitiverse share` inside any committed Git working tree to create a private repository, push all branches and tags, mint a single-use magic link, and publish an encrypted offline bundle to connected `HubMailbox` relays (disable offline mailbox fallback with `--no-offline`). Running `gitiverse share` without `--repo` creates a new repository each time; pass `--repo <repo-id>` to mint additional invite links for an already-shared repository:
+Run `gitiverse share` inside any committed Git working tree to share immediately (auto-starting the background daemon if needed):
 
 ```sh
 gitiverse share
-# Or mint another invite link for an existing shared repository:
-gitiverse share --repo <repo-id>
+# Grant push access with a human-readable expiry duration:
+gitiverse share --cap write --expires 12h
 ```
 
-`gitiverse share` prints three link forms carrying the same 128-bit single-use secret solely in the URL `#fragment`:
+When run inside a Git working tree without `--repo`, `gitiverse share`:
 
-- **HTTPS launcher link**: `https://exadev.github.io/gitiverse/open#<payload>` (static client-side page offering **Open via `gitiverse://` handler**, **Open in local Web UI**, and a copyable CLI command)
-- **Native URI**: `gitiverse://invite#<payload>`
-- **Local Web UI link**: `http://127.0.0.1:9420/#invite=<payload>`
+- Detects an existing `gitiverse` (or `gitiverse://`) remote and reuses that repository idempotently to mint another invite link without creating duplicate repositories (pass `--new` to force creating a brand-new repository, `--remote <name>` to name a different remote, or `--no-remote` to skip adding a local Git remote).
+- Adds the `gitiverse` remote (`gitiverse://<repo-id>`) when missing and sets the current branch upstream only if no upstream is already configured, leaving any existing `origin` remote and tracking branch untouched.
+- Sets repository-local `lfs.locksverify false` when appropriate so `gitiverse://` pushes never stall on unrelated Git LFS lock checks.
+- Pushes all local branches and tags, mints a single-use magic link (configurable with `--cap`, `--expires <DURATION>`, `--expires-secs <N>`, `--max-uses <N>`, `--delegations <N>`, `--public`, `--https-base <URL>`), and publishes an encrypted offline bundle to connected `HubMailbox` relays unless `--no-offline` is passed.
+
+By default, `gitiverse share` prints a compact summary with the bound remote, the browser HTTPS launcher link (`https://exadev.github.io/gitiverse/open#<payload>`), and the terminal `gitiverse join` command; pass `--verbose` (`-v`) to print the invite ID, local Web UI URL, and raw `gitiverse://` URI as well.
+
+Every magic-link URL keeps the 128-bit single-use secret solely in its `#fragment`, and the static launcher page decodes the repository name, capability, and peer fingerprint strictly client-side in your browser while offering **Open via `gitiverse://` handler**, **Open in local Web UI** (`http://127.0.0.1:9420/#invite=<payload>`), and a copyable CLI command.
 
 Your peer can accept the invite and clone into an optional `[DEST]` directory (defaulting to the repository name) with a peer-agnostic `gitiverse://<repo-id>` remote using any of those link forms (supporting multi-peer failover and encrypted private `HubMailbox` store-and-forward sync when an inviter later goes offline):
 
@@ -97,13 +110,22 @@ gitiverse join 'gitiverse://invite#<payload>' [DEST]
 gitiverse clone 'gitiverse://invite#<payload>' [DEST]
 ```
 
+Once inside a shared or cloned working directory with a `gitiverse://` remote, `gitiverse repo info`, `gitiverse repo sync`, `gitiverse repo visibility`, and `gitiverse repo maintainer` automatically infer the repository from the current directory (explicit `<repo-id>` arguments remain supported from anywhere):
+
+```sh
+gitiverse repo info
+gitiverse repo sync
+gitiverse repo visibility public
+gitiverse repo maintainer add <actor-id>
+```
+
 To allow non-maintainer collaborators to onboard further collaborators (`--cap write` / `read` / `maintain`) without requiring the original inviter to remain online, pass `--delegations <N>` (`1` for live re-sharing, `2` to include offline encrypted `HubMailbox` invites):
 
 ```sh
 gitiverse share --cap write --delegations 1
 ```
 
-Repository maintainers can also promote peers directly (`gitiverse repo maintainer add <repo-id> <actor-id>`), authorising them without a delegation hop limit. Diverged concurrent pushes preserve every collaborator's commits non-destructively under `refs/peers/<signer>/heads/<branch>` so another peer's work is never overwritten, and the interactive daemon synchronises known repositories automatically on peer directory changes, mailbox notices, and periodic intervals.
+Repository maintainers can also promote peers directly (`gitiverse repo maintainer add [repo-id] <actor-id>`), authorising them without a delegation hop limit. When peers push commits concurrently on separate nodes, replication preserves every collaborator's diverged branch non-destructively under `refs/peers/<signer>/heads/<branch>` so another peer's work is never overwritten (`git push` against a single local node that already holds newer synced commits still requires fetching and merging first, or `--force`); `git fetch` and `gitiverse repo info` report diverged peer branches with ready-to-run `git merge refs/peers/...` hints, and the interactive daemon synchronises known repositories automatically on peer directory changes, mailbox notices, and periodic intervals.
 
 To make clicked `gitiverse://` links open directly into your local Web UI confirmation prompt, register the OS protocol handler once per machine:
 
@@ -134,7 +156,7 @@ git remote add origin gitiverse://<repo-id>
 git push -u origin main
 ```
 
-When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev.io/`, you can clone directly by repository ID (`gitiverse://<repo-id>`) or target a specific peer (`gitiverse://<peer-actor>/<repo-id>`; run `gitiverse id` on the host machine to display its `ActorId`). For an explicit direct connection over mTLS (default port `9418`), connect before cloning:
+When peers are on the same tailnet, LAN, or connected through `wss://mesh.exadev.io/`, you can clone directly by repository ID (`gitiverse://<repo-id>`) or target a specific peer (`gitiverse clone --peer <actor-id> gitiverse://<repo-id>` or `git clone gitiverse://<peer-actor>/<repo-id>`; run `gitiverse id` on the host machine to display its `ActorId`). For an explicit direct connection over mTLS (default port `9418`), connect before cloning:
 
 ```sh
 gitiverse peer connect 192.0.2.10:9418
@@ -162,7 +184,7 @@ Compiled binaries are written to `target/debug/gitiverse` and `target/debug/git-
 
 ## Where to Go Next
 
-- Start sharing immediately with `gitiverse daemon start` followed by `gitiverse share` in any committed Git repository.
+- Start sharing immediately by running `gitiverse share` inside any committed Git repository (or `gitiverse share --cap write --expires 12h`).
 - Review the static browser launcher source in [docs/open/index.html](docs/open/index.html) or open `http://127.0.0.1:9420/` while the daemon is running.
 - Explore subcommands and `--json` automation options with `gitiverse --help` and `gitiverse <command> --help`.
 
