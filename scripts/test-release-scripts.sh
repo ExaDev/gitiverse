@@ -138,3 +138,44 @@ assert_eq "true" "$SHOULD_RELEASE" "feat after 1.0.0 triggers release"
 assert_eq "1.1.0" "$PLAN_VERSION" "feat after 1.0.0 bumps minor 1.0.0 -> 1.1.0"
 
 echo "PASS: scripts/plan-release.sh and .convco"
+
+# 3. Verify scripts/render-cask.sh produces valid Homebrew Cask Ruby syntax with expected fields.
+CASK_TEST_DIR="$TMP_DIR/cask-test"
+mkdir -p "$CASK_TEST_DIR/scripts"
+cp "$SCRIPT_DIR/render-cask.sh" "$CASK_TEST_DIR/scripts/render-cask.sh"
+TEST_SHA="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+sh "$CASK_TEST_DIR/scripts/render-cask.sh" "v1.2.3" "$TEST_SHA"
+CASK_FILE="$CASK_TEST_DIR/Casks/gitiverse.rb"
+test -f "$CASK_FILE"
+ruby -c "$CASK_FILE" >/dev/null
+grep -q 'cask "gitiverse" do' "$CASK_FILE"
+grep -q 'version "1.2.3"' "$CASK_FILE"
+grep -q "sha256 \"$TEST_SHA\"" "$CASK_FILE"
+grep -q 'url "https://github.com/ExaDev/gitiverse/releases/download/v#{version}/Gitiverse-macos.zip"' "$CASK_FILE"
+grep -q 'name "Gitiverse"' "$CASK_FILE"
+grep -q 'depends_on formula: "exadev/gitiverse/gitiverse"' "$CASK_FILE"
+grep -q 'app "Gitiverse.app"' "$CASK_FILE"
+if sh "$CASK_TEST_DIR/scripts/render-cask.sh" "" "$TEST_SHA" 2>/dev/null; then
+  echo "FAIL: render-cask.sh accepted empty version" >&2
+  exit 1
+fi
+
+echo "PASS: scripts/render-cask.sh"
+
+# 4. On macOS, verify unsigned universal Swift Gitiverse.app packaging.
+if [ "$(uname -s)" = "Darwin" ]; then
+  APP_OUT_DIR="$TMP_DIR/app-out"
+  bash "$SCRIPT_DIR/build-macos-app.sh" "0.0.0" "$APP_OUT_DIR" --unsigned
+  APP_BUNDLE="$APP_OUT_DIR/Gitiverse.app"
+  test -d "$APP_BUNDLE"
+  test ! -e "$APP_OUT_DIR/Gitiverse-macos.zip"
+  plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
+  plutil -lint "$REPO_ROOT/macos/GitiverseHandler/entitlements.plist" >/dev/null
+  lipo_out="$(lipo -info "$APP_BUNDLE/Contents/MacOS/GitiverseHandler")"
+  echo "$lipo_out" | grep -q "arm64"
+  echo "$lipo_out" | grep -q "x86_64"
+  codesign --verify --deep --strict "$APP_BUNDLE"
+  grep -q "<string>0.0.0</string>" "$APP_BUNDLE/Contents/Info.plist"
+  grep -q "<string>gitiverse</string>" "$APP_BUNDLE/Contents/Info.plist"
+  echo "PASS: scripts/build-macos-app.sh (--unsigned)"
+fi
