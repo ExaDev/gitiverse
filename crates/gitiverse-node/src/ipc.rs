@@ -3,6 +3,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gitiverse_ci::{CheckAttestation, CheckStatus};
 use gitiverse_cob::{
@@ -780,26 +781,38 @@ pub async fn execute_ipc_request(
                     signed_refs: Some(signed),
                 })
             } else if is_local_authority || runtime.repos.effective_state(&repo_id).await.is_ok() {
+                if !is_local_authority && writer_token_bytes.is_none() {
+                    return Err(NodeError::AccessDenied(
+                        "write access denied or revoked for this repository".to_owned(),
+                    ));
+                }
                 let (accepted_refs, signed) = runtime
                     .repos
                     .push_local_with_token(&repo_id, &pack_bytes, &specs, writer_token_bytes)
                     .await?;
-                for target_peer in runtime.collect_repo_peer_targets(&repo_id).await {
-                    if let Some(route) = runtime.resolve_route(&target_peer).await {
-                        let _ = runtime
-                            .push_remote_pack(
-                                &route,
-                                repo_id,
-                                pack_bytes.clone(),
-                                wire_updates.clone(),
-                                Some(signed.clone()),
-                                None,
-                            )
-                            .await;
-                    }
-                }
                 if !runtime.hub_sessions.read().await.is_empty() {
                     let _ = runtime.publish_repo_to_mailboxes(&repo_id).await;
+                }
+                let targets = runtime.collect_repo_peer_targets(&repo_id).await;
+                if !targets.is_empty() {
+                    let mut fanout = tokio::task::JoinSet::new();
+                    for target_peer in targets {
+                        let rt = Arc::clone(runtime);
+                        let pb = pack_bytes.clone();
+                        let wu = wire_updates.clone();
+                        let sr = signed.clone();
+                        fanout.spawn(async move {
+                            if let Some(route) = rt.resolve_route(&target_peer).await {
+                                let _ = rt
+                                    .push_remote_pack(&route, repo_id, pb, wu, Some(sr), None)
+                                    .await;
+                            }
+                        });
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        while fanout.join_next().await.is_some() {}
+                    })
+                    .await;
                 }
                 Ok(IpcPayload::PushResult {
                     accepted_refs,

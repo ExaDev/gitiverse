@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -78,7 +81,6 @@ use crate::tailscale::is_tailscale_address;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const RELAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTO_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const DEFAULT_BULK_WINDOW: u64 = 512 * 1024;
@@ -208,6 +210,7 @@ pub struct ManagedHubSession {
     pub active_senders: Arc<StdMutex<Vec<BulkSender>>>,
     pub mailbox_notify: Arc<Notify>,
     pub mailbox_confirm: Arc<StdMutex<HashMap<DeviceId, u64>>>,
+    mailbox_reply_epochs: StdMutex<HashMap<DeviceId, u64>>,
     pub data_lock: AsyncMutex<()>,
     disconnected_tx: watch::Sender<bool>,
     disconnected_rx: watch::Receiver<bool>,
@@ -216,6 +219,24 @@ pub struct ManagedHubSession {
 impl ManagedHubSession {
     async fn bulk_conn_for(&self, peer: DeviceId) -> BulkConnection {
         bulk_conn_in_map(&self.relayed_bulk_conns, &self.session, peer).await
+    }
+
+    fn reply_epoch(&self, peer: &DeviceId) -> u64 {
+        *self
+            .mailbox_reply_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .unwrap_or(&0)
+    }
+
+    fn bump_reply_epoch(&self, peer: &DeviceId) {
+        let mut map = self
+            .mailbox_reply_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = map.get(peer).copied().unwrap_or(0).saturating_add(1);
+        map.insert(*peer, next);
     }
 
     /// Waits until this hub session emits `SessionEvent::Disconnected`.
@@ -287,6 +308,7 @@ pub struct NodeRuntime {
     pending_fetch_offers: StdMutex<HashMap<TransferId, PendingFetchOffer>>,
     completed_push_bulks: StdMutex<HashMap<TransferId, BulkReceiveResult>>,
     push_bulk_waiters: StdMutex<HashMap<TransferId, oneshot::Sender<BulkReceiveResult>>>,
+    applied_mailbox_repos: StdMutex<BTreeSet<(DeviceId, RepoId)>>,
     data_log_lock: AsyncMutex<()>,
 }
 
@@ -335,8 +357,16 @@ impl NodeRuntime {
             pending_fetch_offers: StdMutex::new(HashMap::new()),
             completed_push_bulks: StdMutex::new(HashMap::new()),
             push_bulk_waiters: StdMutex::new(HashMap::new()),
+            applied_mailbox_repos: StdMutex::new(BTreeSet::new()),
             data_log_lock: AsyncMutex::new(()),
         }))
+    }
+
+    fn mailbox_applied_repo(&self, peer: &ActorId, repo_id: &RepoId) -> bool {
+        self.applied_mailbox_repos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(*peer.as_device_id(), *repo_id))
     }
 
     #[must_use]
@@ -744,9 +774,8 @@ impl NodeRuntime {
                 signed_refs,
             } => {
                 let specs = to_ref_update_specs(&updates)?;
-                let (accepted_refs, _) = self
-                    .repos
-                    .ingest_pack_and_refs(
+                let accepted_refs = self
+                    .ingest_remote_pack_push(
                         &repo_id,
                         &pack_bytes,
                         &specs,
@@ -882,8 +911,7 @@ impl NodeRuntime {
             Err(err) => return error_outcome("malformed", &err.to_string()),
         };
         match self
-            .repos
-            .ingest_pack_and_refs(
+            .ingest_remote_pack_push(
                 &repo_id,
                 &pack_bytes,
                 &specs,
@@ -892,7 +920,7 @@ impl NodeRuntime {
             )
             .await
         {
-            Ok((accepted_refs, _)) => ManageOutcome::Ok(
+            Ok(accepted_refs) => ManageOutcome::Ok(
                 GitiverseResponse::PackPush {
                     repo_id,
                     accepted_refs,
@@ -901,6 +929,50 @@ impl NodeRuntime {
             ),
             Err(err) => error_outcome("denied", &err.to_string()),
         }
+    }
+
+    /// Applies an inbound peer push non-destructively via `apply_replicated_refs` when `signed_refs` is supplied.
+    async fn ingest_remote_pack_push(
+        &self,
+        repo_id: &RepoId,
+        pack_bytes: &[u8],
+        specs: &[RefUpdateSpec],
+        signed_refs: Option<SignedRefMap>,
+        expected_signer: Option<ActorId>,
+    ) -> Result<Vec<String>, NodeError> {
+        let state = self.repos.effective_state(repo_id).await?;
+        if let Some(sr) = signed_refs {
+            if let Some(expected) = expected_signer
+                && ActorId(sr.signer) != expected
+                && !state.authorities().contains(&ActorId(sr.signer))
+            {
+                return Err(NodeError::AccessDenied(
+                    "signed-refs signer does not match authenticated caller or repo authority"
+                        .to_owned(),
+                ));
+            }
+            for upd in specs {
+                match (&upd.new_oid, sr.refs.get(&upd.ref_name)) {
+                    (Some(new_oid), Some(sr_oid)) if new_oid.as_str() == sr_oid => {}
+                    (None, None) => {}
+                    _ => {
+                        return Err(NodeError::AccessDenied(format!(
+                            "ref update {} does not match signed-refs payload",
+                            upd.ref_name
+                        )));
+                    }
+                }
+            }
+            let _ = self
+                .repos
+                .apply_replicated_refs(repo_id, pack_bytes, sr, &*self.revocations)
+                .await?;
+            return Ok(specs.iter().map(|s| s.ref_name.clone()).collect());
+        }
+        self.repos
+            .ingest_pack_and_refs(repo_id, pack_bytes, specs, None, expected_signer)
+            .await
+            .map(|(accepted, _)| accepted)
     }
 
     async fn handle_pack_fetch_bulk(
@@ -1265,6 +1337,7 @@ impl NodeRuntime {
             active_senders,
             mailbox_notify,
             mailbox_confirm,
+            mailbox_reply_epochs: StdMutex::new(HashMap::new()),
             data_lock: AsyncMutex::new(()),
             disconnected_tx,
             disconnected_rx,
@@ -1483,6 +1556,14 @@ impl NodeRuntime {
         hub: Arc<ManagedHubSession>,
         mut events_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     ) {
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel::<DataFrame>();
+        let rt_data = Arc::clone(self);
+        let hub_data = Arc::clone(&hub);
+        tokio::spawn(async move {
+            while let Some(frame) = data_rx.recv().await {
+                rt_data.handle_hub_data_frame(&hub_data, frame).await;
+            }
+        });
         let rt = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(event) = events_rx.recv().await {
@@ -1525,10 +1606,16 @@ impl NodeRuntime {
                         let _ = rt.bulk_receiver.on_frame(&conn, &wire_frame).await;
                     }
                     SessionEvent::Data { frame } => {
-                        rt.handle_hub_data_frame(&hub, frame).await;
+                        let _ = data_tx.send(frame);
                     }
                     SessionEvent::RelayedData { from: _, frame, .. } => {
-                        let _ = rt.handle_direct_data_frame(&hub.session, frame).await;
+                        let rt_direct = Arc::clone(&rt);
+                        let hub_direct = Arc::clone(&hub);
+                        tokio::spawn(async move {
+                            let _ = rt_direct
+                                .handle_direct_data_frame(&hub_direct.session, frame)
+                                .await;
+                        });
                     }
                     SessionEvent::Disconnected { .. } => {
                         let _ = hub.disconnected_tx.send(true);
@@ -1624,6 +1711,7 @@ impl NodeRuntime {
                         .unwrap_or_else(|e| e.into_inner());
                     let entry = map.entry(entries.peer).or_insert(0);
                     *entry = (*entry).max(confirmed_seq);
+                    hub.bump_reply_epoch(&entries.peer);
                     hub.mailbox_notify.notify_waiters();
                     return;
                 }
@@ -1639,6 +1727,7 @@ impl NodeRuntime {
                         .unwrap_or_else(|e| e.into_inner());
                     let entry = map.entry(entries.peer).or_insert(0);
                     *entry = (*entry).max(confirmed_seq);
+                    hub.bump_reply_epoch(&entries.peer);
                     hub.mailbox_notify.notify_waiters();
                 }
             }
@@ -1661,11 +1750,18 @@ impl NodeRuntime {
             let Ok(entry) = serde_json::from_slice::<MailboxEntry>(&raw) else {
                 continue;
             };
-            let _ = self.apply_mailbox_entry(entry).await;
+            if let Ok(Some(repo_id)) = self.apply_mailbox_entry(entry).await {
+                let mut map = self
+                    .applied_mailbox_repos
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.insert((*peer, repo_id));
+            }
         }
     }
 
-    async fn apply_mailbox_entry(&self, entry: MailboxEntry) -> Result<(), NodeError> {
+    async fn apply_mailbox_entry(&self, entry: MailboxEntry) -> Result<Option<RepoId>, NodeError> {
+        let mut applied_repo: Option<RepoId> = None;
         match entry {
             MailboxEntry::RepoSnapshot {
                 manifest_cbor_hex,
@@ -1696,6 +1792,7 @@ impl NodeRuntime {
                         )
                         .await?;
                 }
+                applied_repo = Some(repo_id);
             }
             MailboxEntry::CobOps {
                 repo_id,
@@ -1703,10 +1800,14 @@ impl NodeRuntime {
                 object_id,
                 ops_json,
             } => {
-                let _ = self
+                if self
                     .repos
                     .merge_cob_ops(&repo_id, &kind, Some(&object_id), &ops_json)
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    applied_repo = Some(repo_id);
+                }
             }
             MailboxEntry::Attestation {
                 attestation_cbor_hex,
@@ -1714,7 +1815,10 @@ impl NodeRuntime {
                 let bytes = hex::decode(&attestation_cbor_hex)
                     .map_err(|e| NodeError::InvalidInput(e.to_string()))?;
                 let att = CheckAttestation::decode_cbor(&bytes)?;
-                let _ = self.repos.admit_attestation(att).await;
+                let rid = att.repo_id;
+                if self.repos.admit_attestation(att).await.is_ok() {
+                    applied_repo = Some(rid);
+                }
             }
             MailboxEntry::Revocation { entry_cbor_hex } => {
                 let bytes = hex::decode(&entry_cbor_hex)
@@ -1739,13 +1843,13 @@ impl NodeRuntime {
             } => {
                 let own_actor = self.actor_id();
                 let Some(wrapped) = recipients.iter().find(|w| w.recipient == own_actor) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if ephemeral_alg != IdentityKey::ALG_ES256 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let Ok(ephemeral_pub) = hex::decode(&ephemeral_pub_hex) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let eph_key = IdentityKey {
                     alg: ephemeral_alg,
@@ -1757,24 +1861,24 @@ impl NodeRuntime {
                     .derive_shared_secret(&eph_key)
                     .map(Zeroizing::new)
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(wrap_key) =
                     derive_private_update_wrap_key(&shared, &sender, &own_actor, &ephemeral_pub)
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(wrap_nonce_bytes) = hex::decode(&wrapped.nonce_hex) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if wrap_nonce_bytes.len() != 12 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let Ok(wrapped_cek) = hex::decode(&wrapped.wrapped_cek_hex) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(wrap_cipher) = Aes256Gcm::new_from_slice(wrap_key.as_slice()) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(cek_bytes) = wrap_cipher
                     .decrypt(
@@ -1786,19 +1890,19 @@ impl NodeRuntime {
                     )
                     .map(Zeroizing::new)
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(payload_nonce_bytes) = hex::decode(&nonce_hex) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if payload_nonce_bytes.len() != 12 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let Ok(ciphertext) = hex::decode(&ciphertext_hex) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(payload_cipher) = Aes256Gcm::new_from_slice(cek_bytes.as_slice()) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let mut aad = Vec::with_capacity(ActorId::SIZE + ephemeral_pub.len());
                 aad.extend_from_slice(sender.as_bytes());
@@ -1813,15 +1917,15 @@ impl NodeRuntime {
                     )
                     .map(Zeroizing::new)
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(update) =
                     serde_json::from_slice::<SealedPrivateUpdate>(plaintext.as_slice())
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Ok(state) = self.repos.effective_state(&update.repo_id).await else {
-                    return Ok(());
+                    return Ok(None);
                 };
 
                 for cob in update
@@ -1903,9 +2007,10 @@ impl NodeRuntime {
                         }
                     }
                 }
+                applied_repo = Some(update.repo_id);
             }
         }
-        Ok(())
+        Ok(applied_repo)
     }
 
     async fn find_route_for_device(&self, target: DeviceId) -> Option<PeerRoute> {
@@ -2099,11 +2204,7 @@ impl NodeRuntime {
         repo_id: RepoId,
         token: Option<CoseSign1>,
     ) -> Result<GitiverseResponse, NodeError> {
-        let timeout = match route {
-            PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
-            PeerRoute::Relayed { .. } => RELAY_REQUEST_TIMEOUT,
-        };
-        self.fetch_remote_repo_info_with_timeout(route, repo_id, token, timeout)
+        self.fetch_remote_repo_info_with_timeout(route, repo_id, token, DEFAULT_REQUEST_TIMEOUT)
             .await
     }
 
@@ -2142,18 +2243,8 @@ impl NodeRuntime {
             .find_token_for(&repo_id, RepoAction::Read, token)
             .await?;
         let req = GitiverseRequest::RefsList { repo_id, prefix };
-        let timeout = match route {
-            PeerRoute::Direct(_) => DEFAULT_REQUEST_TIMEOUT,
-            PeerRoute::Relayed { .. } => RELAY_REQUEST_TIMEOUT,
-        };
         let outcome = self
-            .send_manage_with_timeout(
-                route,
-                req.to_manage_command(),
-                repo_scope(&repo_id),
-                token,
-                timeout,
-            )
+            .send_manage(route, req.to_manage_command(), repo_scope(&repo_id), token)
             .await?;
         match parse_gitiverse_outcome(outcome)? {
             GitiverseResponse::RefsList {
@@ -2960,6 +3051,7 @@ impl NodeRuntime {
         explicit_token: Option<CoseSign1>,
     ) -> Result<EffectiveRepoState, NodeError> {
         if let Some(peer) = preferred_peer {
+            let before_sync = self.repo_mailbox_snapshot(&repo_id).await;
             if let Some(route) = self.resolve_route(&peer).await {
                 match self.sync_from_route(&route, repo_id, explicit_token).await {
                     Ok(state) => {
@@ -2968,8 +3060,14 @@ impl NodeRuntime {
                     }
                     Err(NodeError::AccessDenied(msg)) => return Err(NodeError::AccessDenied(msg)),
                     Err(err) if matches!(route, PeerRoute::Relayed { .. }) => {
-                        let seq = self.pull_mailbox_from_hubs(&peer).await?;
-                        if seq > 0
+                        let _ = self.pull_mailbox_from_hubs(&peer).await?;
+                        let after = self.repo_mailbox_snapshot(&repo_id).await;
+                        let delivered_via_mailbox = after != before_sync
+                            || (!matches!(
+                                err,
+                                NodeError::NotFound(_) | NodeError::RepoNotFound(_)
+                            ) && self.mailbox_applied_repo(&peer, &repo_id));
+                        if delivered_via_mailbox
                             && let Ok(state) = self.repos.effective_state(&repo_id).await
                         {
                             let _ = self.repos.record_repo_peer(&repo_id, peer).await;
@@ -2999,28 +3097,41 @@ impl NodeRuntime {
             let mut pulled_mailboxes: BTreeSet<ActorId> = BTreeSet::new();
             let mut synced = None;
             let mut first_denied: Option<String> = None;
+            let has_hubs = !self.hub_sessions.read().await.is_empty();
+            let mut futs: Vec<BoxFuture<'_, PeerSyncOutcome>> =
+                Vec::with_capacity(targeted_peers.len());
             for peer in &targeted_peers {
-                let mut synced_from_this_peer = false;
-                if let Some(route) = self.resolve_route(peer).await {
-                    match self
-                        .sync_from_route(&route, repo_id, explicit_token.clone())
-                        .await
-                    {
-                        Ok(st) => {
-                            let _ = self.repos.record_repo_peer(&repo_id, *peer).await;
-                            synced = Some(st);
-                            synced_from_this_peer = true;
+                let peer_id = *peer;
+                let token_clone = explicit_token.clone();
+                futs.push(Box::pin(async move {
+                    let mut sync_res: Option<Result<EffectiveRepoState, NodeError>> = None;
+                    let mut synced_ok = false;
+                    if let Some(route) = self.resolve_route(&peer_id).await {
+                        let res = self.sync_from_route(&route, repo_id, token_clone).await;
+                        if res.is_ok() {
+                            let _ = self.repos.record_repo_peer(&repo_id, peer_id).await;
+                            synced_ok = true;
                         }
-                        Err(NodeError::AccessDenied(msg)) if first_denied.is_none() => {
-                            first_denied = Some(msg);
-                        }
-                        _ => {}
+                        sync_res = Some(res);
                     }
+                    let mut pulled_mailbox = false;
+                    if !synced_ok || has_hubs {
+                        let _ = self.pull_mailbox_from_hubs(&peer_id).await;
+                        pulled_mailbox = true;
+                    }
+                    (peer_id, sync_res, pulled_mailbox)
+                }));
+            }
+            for (peer_id, sync_res, pulled_mailbox) in join_all_vec(futs).await {
+                if pulled_mailbox {
+                    pulled_mailboxes.insert(peer_id);
                 }
-                if (!synced_from_this_peer || !self.hub_sessions.read().await.is_empty())
-                    && pulled_mailboxes.insert(*peer)
-                {
-                    let _ = self.pull_mailbox_from_hubs(peer).await;
+                match sync_res {
+                    Some(Ok(st)) => synced = Some(st),
+                    Some(Err(NodeError::AccessDenied(msg))) if first_denied.is_none() => {
+                        first_denied = Some(msg);
+                    }
+                    _ => {}
                 }
             }
             if local_visibility == Some(RepoVisibility::Private)
@@ -3116,62 +3227,128 @@ impl NodeRuntime {
             return Err(NodeError::RepoNotFound(repo_id.to_string()));
         }
 
-        let mut routes: Vec<(ActorId, PeerRoute)> = Vec::new();
+        let mut direct_routes: Vec<(ActorId, PeerRoute)> = Vec::new();
+        let mut seen_peers: BTreeSet<ActorId> = BTreeSet::new();
         {
             let direct = self.direct_sessions.read().await;
             for s in direct.iter() {
-                if !s.is_closed() && s.peer != own_actor {
-                    routes.push((s.peer, PeerRoute::Direct(Arc::clone(s))));
+                if !s.is_closed() && s.peer != own_actor && seen_peers.insert(s.peer) {
+                    direct_routes.push((s.peer, PeerRoute::Direct(Arc::clone(s))));
                 }
             }
         }
+        let mut relayed_routes: Vec<(ActorId, PeerRoute)> = Vec::new();
         if local_state.is_none() {
             let hubs = self.hub_sessions.read().await;
             for hub in hubs.iter() {
                 for entry in hub.session.directory().await {
                     if entry.device != self.identity.device_id() {
                         let peer = ActorId(entry.device);
-                        routes.push((
-                            peer,
-                            PeerRoute::Relayed {
-                                hub: Arc::clone(hub),
-                                target: peer,
-                            },
-                        ));
+                        if seen_peers.insert(peer) {
+                            relayed_routes.push((
+                                peer,
+                                PeerRoute::Relayed {
+                                    hub: Arc::clone(hub),
+                                    target: peer,
+                                },
+                            ));
+                        }
                     }
                 }
             }
         }
 
         let mut synced = None;
-        for (peer, route) in routes {
-            if matches!(route, PeerRoute::Relayed { .. })
-                && self
-                    .fetch_remote_repo_info_with_timeout(
-                        &route,
-                        repo_id,
-                        explicit_token.clone(),
-                        RELAY_PROBE_TIMEOUT,
-                    )
-                    .await
-                    .is_err()
-            {
-                continue;
+        if !direct_routes.is_empty() {
+            let mut direct_futs: Vec<BoxFuture<'_, Option<(ActorId, EffectiveRepoState)>>> =
+                Vec::with_capacity(direct_routes.len());
+            for (peer, route) in direct_routes {
+                let token_clone = explicit_token.clone();
+                direct_futs.push(Box::pin(async move {
+                    match self.sync_from_route(&route, repo_id, token_clone).await {
+                        Ok(st) => Some((peer, st)),
+                        Err(_) => None,
+                    }
+                }));
             }
-            if let Ok(st) = self
-                .sync_from_route(&route, repo_id, explicit_token.clone())
-                .await
-            {
-                let _ = self.repos.record_repo_peer(&repo_id, peer).await;
-                synced = Some(st);
+            for item in join_all_vec(direct_futs).await.into_iter().flatten() {
+                let _ = self.repos.record_repo_peer(&repo_id, item.0).await;
+                synced = Some(item.1);
             }
         }
 
-        // Also pull mailboxes of all known peers from connected hubs.
-        let known_peers = self.peers.list().await.unwrap_or_default();
-        for p in known_peers {
-            if p.actor_id != self.actor_id() {
-                let _ = self.pull_mailbox_from_hubs(&p.actor_id).await;
+        if synced.is_none() && !relayed_routes.is_empty() {
+            for batch in relayed_routes.chunks(16) {
+                let mut probe_futs: Vec<BoxFuture<'_, Option<(ActorId, PeerRoute)>>> =
+                    Vec::with_capacity(batch.len());
+                for (peer, route) in batch {
+                    let peer_id = *peer;
+                    let route_clone = route.clone();
+                    let token_clone = explicit_token.clone();
+                    probe_futs.push(Box::pin(async move {
+                        if self
+                            .fetch_remote_repo_info_with_timeout(
+                                &route_clone,
+                                repo_id,
+                                token_clone,
+                                RELAY_PROBE_TIMEOUT,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            Some((peer_id, route_clone))
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                let responders: Vec<(ActorId, PeerRoute)> = join_all_vec(probe_futs)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if !responders.is_empty() {
+                    let mut sync_futs: Vec<BoxFuture<'_, Option<(ActorId, EffectiveRepoState)>>> =
+                        Vec::with_capacity(responders.len());
+                    for (peer, route) in responders {
+                        let token_clone = explicit_token.clone();
+                        sync_futs.push(Box::pin(async move {
+                            match self.sync_from_route(&route, repo_id, token_clone).await {
+                                Ok(st) => Some((peer, st)),
+                                Err(_) => None,
+                            }
+                        }));
+                    }
+                    for item in join_all_vec(sync_futs).await.into_iter().flatten() {
+                        let _ = self.repos.record_repo_peer(&repo_id, item.0).await;
+                        synced = Some(item.1);
+                    }
+                    if synced.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Also pull mailboxes of all known peers concurrently when repository discovery still needs state.
+        if synced.is_none() {
+            let known_peers: Vec<ActorId> = self
+                .peers
+                .list()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.actor_id)
+                .filter(|id| *id != own_actor)
+                .collect();
+            if !known_peers.is_empty() {
+                let mut mb_futs: Vec<BoxFuture<'_, ()>> = Vec::with_capacity(known_peers.len());
+                for peer_id in known_peers {
+                    mb_futs.push(Box::pin(async move {
+                        let _ = self.pull_mailbox_from_hubs(&peer_id).await;
+                    }));
+                }
+                let _ = join_all_vec(mb_futs).await;
             }
         }
 
@@ -3322,7 +3499,11 @@ impl NodeRuntime {
         }
         for hub in hubs {
             loop {
-                let current_head = head_seq_for(&*self.storage, &target_dev).await?;
+                let current_head = {
+                    let _guard = hub.data_lock.lock().await;
+                    head_seq_for(&*self.storage, &target_dev).await?
+                };
+                let start_epoch = hub.reply_epoch(&target_dev);
                 {
                     let mut map = hub
                         .mailbox_confirm
@@ -3337,9 +3518,26 @@ impl NodeRuntime {
                     }))
                     .await?;
 
-                let notified = hub.mailbox_notify.notified();
-                let _ = tokio::time::timeout(Duration::from_millis(300), notified).await;
-                let new_head = head_seq_for(&*self.storage, &target_dev).await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(1_000);
+                loop {
+                    let notified = hub.mailbox_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if hub.reply_epoch(&target_dev) > start_epoch {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero()
+                        || tokio::time::timeout(remaining, notified).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                // Wait for any in-flight `replay_new_mailbox_entries` holding `hub.data_lock` to complete.
+                let new_head = {
+                    let _guard = hub.data_lock.lock().await;
+                    head_seq_for(&*self.storage, &target_dev).await?
+                };
                 if new_head == current_head {
                     break;
                 }
@@ -4651,6 +4849,85 @@ fn derive_private_update_wrap_key(
     hk.expand(b"gitiverse-private-update-wrap-v1", okm.as_mut())
         .map_err(|e| NodeError::Config(format!("HKDF wrap key derivation failed: {e}")))?;
     Ok(okm)
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type PeerSyncOutcome = (ActorId, Option<Result<EffectiveRepoState, NodeError>>, bool);
+
+#[derive(PartialEq, Eq)]
+struct RepoMailboxSnapshot {
+    has_state: bool,
+    refs: BTreeMap<String, String>,
+    latest_sr: Option<(DeviceId, u64)>,
+    check_keys: Vec<String>,
+    known_peers: Vec<ActorId>,
+}
+
+impl NodeRuntime {
+    async fn repo_mailbox_snapshot(&self, repo_id: &RepoId) -> RepoMailboxSnapshot {
+        let has_state = self.repos.effective_state(repo_id).await.is_ok();
+        let refs = self
+            .repos
+            .git_store(repo_id)
+            .list_refs(None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, v.as_str().to_owned()))
+            .collect();
+        let latest_sr = self
+            .repos
+            .latest_signed_refs(repo_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| (s.signer, s.seq));
+        let mut check_keys = self
+            .storage
+            .keys(&format!("repos/{}/checks/", repo_id.to_hex()))
+            .await
+            .unwrap_or_default();
+        check_keys.sort();
+        let mut known_peers = self
+            .repos
+            .list_repo_peers(repo_id)
+            .await
+            .unwrap_or_default();
+        known_peers.sort();
+        RepoMailboxSnapshot {
+            has_state,
+            refs,
+            latest_sr,
+            check_keys,
+            known_peers,
+        }
+    }
+}
+
+/// Drives a small batch of borrowed futures concurrently to completion without requiring `'static`.
+async fn join_all_vec<'a, T>(mut futs: Vec<BoxFuture<'a, T>>) -> Vec<T> {
+    if futs.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot, out) in futs.iter_mut().zip(results.iter_mut()) {
+            if out.is_none() {
+                match slot.as_mut().poll(cx) {
+                    Poll::Ready(val) => *out = Some(val),
+                    Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
 }
 
 /// Formats a [`TransferId`] helper re-export for logging/diagnostics.
