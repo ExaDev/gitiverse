@@ -88,6 +88,36 @@ jobs:
             exit 1
           fi
           rm -f "$tmp_formula"
+          if [ -f Casks/gitiverse.rb ]; then
+            ruby -c Casks/gitiverse.rb
+            cask_version="$(sed -nE 's/^[[:space:]]*version "([^"]+)"$/\1/p' Casks/gitiverse.rb)"
+            cask_sha="$(sed -nE 's/^[[:space:]]*sha256 "([^"]+)"$/\1/p' Casks/gitiverse.rb)"
+            test -n "$cask_version"
+            test -n "$cask_sha"
+            tmp_cask="$(mktemp)"
+            cp Casks/gitiverse.rb "$tmp_cask"
+            scripts/render-cask.sh "$cask_version" "$cask_sha"
+            if ! cmp -s Casks/gitiverse.rb "$tmp_cask"; then
+              cp "$tmp_cask" Casks/gitiverse.rb
+              rm -f "$tmp_cask"
+              echo "Casks/gitiverse.rb does not match scripts/render-cask.sh output" >&2
+              exit 1
+            fi
+            rm -f "$tmp_cask"
+          fi
+
+  macos-app:
+    name: Build Unsigned macOS Handler App
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out gitiverse
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build and verify unsigned universal Gitiverse.app
+        run: bash scripts/build-macos-app.sh 0.0.0 "$RUNNER_TEMP/macos-app" --unsigned
 
   crates:
     name: Crates Packaging Check
@@ -205,13 +235,13 @@ jobs:
 
   required-checks:
     name: Required Checks
-    needs: [ci, crates, commits]
+    needs: [ci, crates, commits, macos-app]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job did not succeed
         run: |
-          if [[ "${{ needs.ci.result }}" != "success" || "${{ needs.crates.result }}" != "success" || ( "${{ needs.commits.result }}" != "success" && "${{ needs.commits.result }}" != "skipped" ) ]]; then
+          if [[ "${{ needs.ci.result }}" != "success" || "${{ needs.crates.result }}" != "success" || "${{ needs.macos-app.result }}" != "success" || ( "${{ needs.commits.result }}" != "success" && "${{ needs.commits.result }}" != "skipped" ) ]]; then
             echo "One or more required jobs did not succeed:"
             echo '${{ toJSON(needs) }}'
             exit 1
@@ -328,10 +358,69 @@ jobs:
           name: release-${{ matrix.asset }}
           path: dist/*
 
+  build-macos-cask:
+    name: Build Signed macOS Cask Bundle
+    needs: [plan-release]
+    if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out gitiverse
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check Apple Developer ID and notarisation secrets
+        id: secrets
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in \
+            APPLE_DEVELOPER_ID_CERT_P12 \
+            APPLE_DEVELOPER_ID_PASSWORD \
+            APPLE_NOTARY_KEY_P8 \
+            APPLE_NOTARY_KEY_ID \
+            APPLE_NOTARY_ISSUER_ID
+          do
+            if [ -z "${!var:-}" ]; then
+              missing+=("$var")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice::Skipping signed macOS Cask build; missing GitHub Actions secrets: ${missing[*]}"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, notarise, and staple Gitiverse.app
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.plan-release.outputs.version }}
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: bash scripts/build-macos-app.sh "$RELEASE_VERSION" dist
+
+      - name: Upload signed macOS Cask artifact
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-macos-cask
+          path: dist/Gitiverse-macos.zip*
+
   release:
     name: Publish GitHub Release and Update Homebrew Formula
-    needs: [plan-release, build-release]
-    if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.build-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
+    needs: [plan-release, build-release, build-macos-cask]
+    if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.build-release.result == 'success' && needs.build-macos-cask.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -404,6 +493,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock Formula/gitiverse.rb
+
+          if [ -f ../artifacts/Gitiverse-macos.zip ]; then
+            test -f ../artifacts/Gitiverse-macos.zip.sha256
+            cask_sha="$(awk '{print $1}' ../artifacts/Gitiverse-macos.zip.sha256)"
+            ./scripts/render-cask.sh "$VERSION" "$cask_sha"
+            ruby -c Casks/gitiverse.rb
+            git add Casks/gitiverse.rb
+          fi
+
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): prepare release $TAG"
           fi
@@ -413,11 +511,16 @@ jobs:
 
           git push --atomic origin HEAD:main "refs/tags/$TAG"
 
+          upload_assets=(../artifacts/*.tar.gz ../artifacts/*.sha256)
+          if [ -f ../artifacts/Gitiverse-macos.zip ]; then
+            upload_assets+=(../artifacts/Gitiverse-macos.zip)
+          fi
+
           gh release create "$TAG" --draft --verify-tag \
             --repo "$GITHUB_REPOSITORY" \
             --title "gitiverse $TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
-          gh release upload "$TAG" ../artifacts/*.tar.gz ../artifacts/*.sha256 \
+          gh release upload "$TAG" "${upload_assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
