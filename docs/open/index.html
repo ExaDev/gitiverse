@@ -30,8 +30,8 @@
         --border: #30363d;
         --text: #f0f6fc;
         --muted: #9198a1;
-        --accent: #2f81f7;
-        --accent-hover: #58a6ff;
+        --accent: #1f6feb;
+        --accent-hover: #1158c7;
         --accent-text: #ffffff;
         --danger: #f85149;
         --focus: #58a6ff;
@@ -138,9 +138,40 @@
       border-color: var(--text);
     }
 
-    a:focus-visible, button:focus-visible, summary:focus-visible {
+    a:focus-visible, button:focus-visible, summary:focus-visible, pre:focus-visible {
       outline: 3px solid var(--focus);
       outline-offset: 2px;
+    }
+
+    .invite-meta {
+      margin: 1rem 0 1.25rem;
+      padding: 0.75rem 1rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      font-size: 0.9rem;
+    }
+
+    .meta-row {
+      display: grid;
+      grid-template-columns: 6.25rem 1fr;
+      gap: 0.5rem 0.75rem;
+      align-items: baseline;
+    }
+
+    .invite-meta dt {
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .invite-meta dd {
+      margin: 0;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      overflow-wrap: anywhere;
     }
 
     .cmd-row {
@@ -164,6 +195,10 @@
       max-width: 100%;
       flex: 1 1 14rem;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    #cli-command {
       word-break: break-all;
     }
 
@@ -205,10 +240,12 @@
     }
 
     @media (forced-colors: active) {
-      .card, .btn, pre {
+      .card, .btn, pre, .invite-meta {
         border: 1px solid CanvasText;
       }
       .btn.primary {
+        background: Highlight;
+        color: HighlightText;
         border: 2px solid Highlight;
       }
     }
@@ -223,6 +260,21 @@
         <h1>Accept Private Gitiverse Invite</h1>
         <p>The invite secret remains solely inside your browser URL fragment (<code>#...</code>) and is never sent to any web server.</p>
 
+        <dl id="invite-meta" class="invite-meta" hidden>
+          <div id="meta-repo-row" class="meta-row" hidden>
+            <dt>Repository</dt>
+            <dd id="meta-repo"></dd>
+          </div>
+          <div id="meta-cap-row" class="meta-row" hidden>
+            <dt>Access</dt>
+            <dd id="meta-cap"></dd>
+          </div>
+          <div id="meta-peer-row" class="meta-row" hidden>
+            <dt>Peer</dt>
+            <dd id="meta-peer"></dd>
+          </div>
+        </dl>
+
         <div class="actions">
           <a id="open-native-link" class="btn primary" href="#">Open via gitiverse:// handler</a>
           <a id="open-web-link" class="btn secondary" href="#">Open in local Web UI</a>
@@ -230,7 +282,7 @@
 
         <h2>Or join from your terminal</h2>
         <div class="cmd-row">
-          <pre id="cli-command">gitiverse join 'gitiverse://invite#...'</pre>
+          <pre id="cli-command" tabindex="0">gitiverse join 'gitiverse://invite#...'</pre>
           <button id="copy-btn" class="btn secondary" type="button">Copy command</button>
         </div>
         <p id="copy-status" class="status" role="status" aria-live="polite"></p>
@@ -239,27 +291,23 @@
       <section id="empty-view" hidden>
         <h1>Open a Gitiverse Magic Link</h1>
         <p id="empty-reason">No valid invite payload was found in the URL fragment.</p>
-        <p>To generate a single-use private repository link, start <code>gitiverse daemon start</code>, then run <code>gitiverse share</code> in another terminal inside a committed Git repository and send the printed URL to your peer.</p>
-        <pre># Terminal 1: start the daemon
-gitiverse daemon start
-
-# Terminal 2: share a repository
+        <p>To generate a single-use private repository link, run <code>gitiverse share</code> inside any committed Git repository (it starts the background daemon automatically if needed) and send the printed URL to your peer.</p>
+        <pre tabindex="0"># Share the current Git repository (auto-starts daemon if needed)
 cd your-project
 gitiverse share</pre>
       </section>
 
       <details>
         <summary>Install Gitiverse</summary>
-        <p style="margin-top: 0.75rem;">Requires Git 2.30+. Install <code>gitiverse</code> and <code>git-remote-gitiverse</code>, start the daemon, and register the <code>gitiverse://</code> handler required for the button above:</p>
-        <pre>brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
+        <p style="margin-top: 0.75rem;">Requires Git 2.30+. Install <code>gitiverse</code> and <code>git-remote-gitiverse</code>, and optionally register the <code>gitiverse://</code> handler for the button above (<code>gitiverse share</code> and <code>gitiverse join</code> start the background daemon automatically on first use):</p>
+        <pre tabindex="0">brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
 brew install exadev/gitiverse/gitiverse
 
 # Or install from crates.io:
 cargo install gitiverse
 
-# Start the daemon in foreground (includes local Web UI at http://127.0.0.1:9420)
-# Or on Homebrew: brew services start exadev/gitiverse/gitiverse
-gitiverse daemon start
+# Optional: start the daemon explicitly or via Homebrew services (Web UI: http://127.0.0.1:9420)
+gitiverse daemon start --background
 
 # Required once per machine for "Open via gitiverse:// handler":
 gitiverse install-handler</pre>
@@ -278,6 +326,172 @@ gitiverse install-handler</pre>
       var cliCmd = document.getElementById("cli-command");
       var copyBtn = document.getElementById("copy-btn");
       var copyStatus = document.getElementById("copy-status");
+      var inviteMeta = document.getElementById("invite-meta");
+      var metaRepoRow = document.getElementById("meta-repo-row");
+      var metaRepo = document.getElementById("meta-repo");
+      var metaCapRow = document.getElementById("meta-cap-row");
+      var metaCap = document.getElementById("meta-cap");
+      var metaPeerRow = document.getElementById("meta-peer-row");
+      var metaPeer = document.getElementById("meta-peer");
+
+      var CAP_LABELS = {
+        "exadev.io/gitiverse:read": "read (clone & fetch)",
+        "exadev.io/gitiverse:write": "write (read, push & collaborate)",
+        "exadev.io/gitiverse:maintain": "maintain (read, push & govern)",
+        "exadev.io/gitiverse:ci": "ci (read & publish CI attestations)"
+      };
+
+      function decodeBase64Url(input) {
+        var norm = input.replace(/-/g, "+").replace(/_/g, "/");
+        var padLen = (4 - (norm.length % 4)) % 4;
+        var padded = norm + "====".slice(0, padLen);
+        var bin = atob(padded);
+        var out = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      }
+
+      function decodeCbor(bytes) {
+        var pos = 0;
+        var textDec = new TextDecoder("utf-8", { fatal: true });
+
+        function readUint(ai) {
+          if (ai < 24) return ai;
+          if (ai === 24) {
+            if (pos + 1 > bytes.length) throw new Error("eof");
+            return bytes[pos++];
+          }
+          if (ai === 25) {
+            if (pos + 2 > bytes.length) throw new Error("eof");
+            var v = (bytes[pos] << 8) | bytes[pos + 1];
+            pos += 2;
+            return v;
+          }
+          if (ai === 26) {
+            if (pos + 4 > bytes.length) throw new Error("eof");
+            var v4 = ((bytes[pos] * 16777216) + ((bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]));
+            pos += 4;
+            return v4;
+          }
+          if (ai === 27) {
+            if (pos + 8 > bytes.length) throw new Error("eof");
+            var hi = (bytes[pos] * 16777216) + ((bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]);
+            var lo = (bytes[pos + 4] * 16777216) + ((bytes[pos + 5] << 16) | (bytes[pos + 6] << 8) | bytes[pos + 7]);
+            pos += 8;
+            return hi * 4294967296 + lo;
+          }
+          throw new Error("unsupported int length");
+        }
+
+        function readItem(depth) {
+          if (depth > 8 || pos >= bytes.length) throw new Error("invalid cbor");
+          var b = bytes[pos++];
+          var mt = b >> 5;
+          var ai = b & 31;
+          if (mt === 0) return readUint(ai);
+          if (mt === 1) return -1 - readUint(ai);
+          if (mt === 2 || mt === 3) {
+            var len = readUint(ai);
+            if (len < 0 || pos + len > bytes.length) throw new Error("oob");
+            var slice = bytes.subarray(pos, pos + len);
+            pos += len;
+            return mt === 2 ? slice : textDec.decode(slice);
+          }
+          if (mt === 4) {
+            var alen = readUint(ai);
+            if (alen > 128) throw new Error("array too large");
+            var arr = [];
+            for (var i = 0; i < alen; i++) arr.push(readItem(depth + 1));
+            return arr;
+          }
+          if (mt === 5) {
+            var mlen = readUint(ai);
+            if (mlen > 64) throw new Error("map too large");
+            var obj = Object.create(null);
+            for (var j = 0; j < mlen; j++) {
+              var k = readItem(depth + 1);
+              var val = readItem(depth + 1);
+              if (typeof k === "string") obj[k] = val;
+            }
+            return obj;
+          }
+          if (mt === 6) {
+            readUint(ai);
+            return readItem(depth + 1);
+          }
+          if (mt === 7) {
+            if (ai === 20) return false;
+            if (ai === 21) return true;
+            if (ai === 22 || ai === 23) return null;
+            var simpleWidth = ai === 24 ? 1 : ai === 25 ? 2 : ai === 26 ? 4 : ai === 27 ? 8 : 0;
+            if (simpleWidth > 0) {
+              if (pos + simpleWidth > bytes.length) throw new Error("eof");
+              pos += simpleWidth;
+              return null;
+            }
+            throw new Error("unsupported simple");
+          }
+          throw new Error("unknown major type");
+        }
+
+        var value = readItem(0);
+        if (pos !== bytes.length) throw new Error("trailing bytes");
+        return value;
+      }
+
+      function toHex(arr) {
+        var hex = "";
+        for (var i = 0; i < arr.length; i++) {
+          hex += arr[i].toString(16).padStart(2, "0");
+        }
+        return hex;
+      }
+
+      function renderInviteMeta(frag) {
+        metaRepoRow.hidden = true;
+        metaCapRow.hidden = true;
+        metaPeerRow.hidden = true;
+        inviteMeta.hidden = true;
+        metaRepo.textContent = "";
+        metaCap.textContent = "";
+        metaPeer.textContent = "";
+
+        try {
+          var decoded = decodeCbor(decodeBase64Url(frag));
+          if (!decoded || typeof decoded !== "object") return;
+
+          var anyShown = false;
+          var repoName = typeof decoded["repo-name"] === "string" ? decoded["repo-name"].trim() : "";
+          var repoIdBytes = decoded["repo-id"] instanceof Uint8Array && decoded["repo-id"].length === 32 ? decoded["repo-id"] : null;
+          if (repoName || repoIdBytes) {
+            var shortRepo = repoIdBytes ? toHex(repoIdBytes).slice(0, 12) + "..." : "";
+            metaRepo.textContent = repoName && shortRepo ? repoName + " (" + shortRepo + ")" : (repoName || shortRepo);
+            metaRepoRow.hidden = false;
+            anyShown = true;
+          }
+
+          if (typeof decoded["capability"] === "string" && decoded["capability"].trim()) {
+            var rawCap = decoded["capability"].trim();
+            metaCap.textContent = Object.prototype.hasOwnProperty.call(CAP_LABELS, rawCap) ? CAP_LABELS[rawCap] : rawCap;
+            metaCapRow.hidden = false;
+            anyShown = true;
+          }
+
+          if (decoded["peer-actor"] instanceof Uint8Array && decoded["peer-actor"].length === 32) {
+            metaPeer.textContent = toHex(decoded["peer-actor"]).slice(0, 12) + "...";
+            metaPeerRow.hidden = false;
+            anyShown = true;
+          }
+
+          if (anyShown) {
+            inviteMeta.hidden = false;
+          }
+        } catch (_err) {
+          inviteMeta.hidden = true;
+        }
+      }
 
       function renderHash() {
         var raw = (window.location.hash || "").replace(/^#/, "").trim();
@@ -305,6 +519,7 @@ gitiverse install-handler</pre>
         nativeLink.setAttribute("href", uri);
         webLink.setAttribute("href", localWeb);
         cliCmd.textContent = commandText;
+        renderInviteMeta(frag);
 
         emptyView.hidden = true;
         validView.hidden = false;
