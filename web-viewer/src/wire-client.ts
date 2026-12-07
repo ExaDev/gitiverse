@@ -625,6 +625,36 @@ async function fetchLiveWithToken(
   };
 }
 
+async function sendSyncAck(
+  session: ReturnType<typeof createMeshSession>,
+  repoId: Uint8Array<ArrayBuffer>,
+  repoIdString: string,
+  peerActor: Uint8Array<ArrayBuffer>,
+  token: CapabilityToken,
+  timeoutMs: number,
+  inviteIdHex?: string,
+): Promise<void> {
+  try {
+    await session.sendManageRequest(
+      {
+        verb: CAP_READ,
+        params: {
+          version: 1,
+          verb: "sync.ack",
+          "repo-id": repoId,
+          ...(inviteIdHex !== undefined ? { "invite-id": inviteIdHex } : {}),
+        },
+      },
+      repoScope(repoIdString),
+      peerActor,
+      token,
+      Math.min(timeoutMs, 2_000),
+    );
+  } catch {
+    // Older host peers return `unsupported` or close the ephemeral session immediately; treat as advisory.
+  }
+}
+
 export async function inspectInviteRepository(
   invite: ParsedInvite,
   deps: WireClientDeps = {},
@@ -720,6 +750,15 @@ export async function inspectInviteRepository(
         runtime.requestTimeoutMs,
         onProgress,
       );
+      await sendSyncAck(
+        session,
+        invite.repoId,
+        invite.repoIdString,
+        invite.peerActor,
+        token,
+        runtime.requestTimeoutMs,
+        invite.inviteIdHex,
+      );
       const resolvedExpiresAtMs = existingSession?.expiresAtMs ?? decodeTokenExpiresMs(token);
       await runtime.sessionStore.save({
         repoIdHex: invite.repoIdHex,
@@ -774,7 +813,7 @@ export async function openSavedSession(
   await session.connect(toDialAddress(saved.hubUrl), [DOMAIN_ID]);
 
   try {
-    return await fetchLiveWithToken(
+    const loaded = await fetchLiveWithToken(
       session,
       repoId,
       saved.repoIdHex,
@@ -786,6 +825,15 @@ export async function openSavedSession(
       runtime.requestTimeoutMs,
       onProgress,
     );
+    await sendSyncAck(
+      session,
+      repoId,
+      saved.repoIdString,
+      peerActor,
+      token,
+      runtime.requestTimeoutMs,
+    );
+    return loaded;
   } finally {
     await session.close();
   }

@@ -32,6 +32,7 @@ describe("wire-client integration over paired wire-mesh transport", () => {
 
       expect(env.stats.redeemCount).toBe(1);
       expect(env.stats.bulkFetchCount).toBe(1);
+      expect(env.stats.syncAckCount).toBe(1);
       expect(loaded.source).toBe("live-peer");
       expect(loaded.repo.name).toBe(fixture.expected.repo_name);
       expect(loaded.verification.signedRefsVerified).toBe(true);
@@ -55,6 +56,7 @@ describe("wire-client integration over paired wire-mesh transport", () => {
       });
       expect(env.stats.redeemCount).toBe(1);
       expect(resumed.reusedSession).toBe(true);
+      expect(env.stats.syncAckCount).toBe(2);
 
       const saved = await sessionStore.get(env.onlineInvite.repoIdHex);
       expect(saved).toBeDefined();
@@ -67,6 +69,7 @@ describe("wire-client integration over paired wire-mesh transport", () => {
           requestTimeoutMs: 4_000,
         });
         expect(env.stats.redeemCount).toBe(1);
+        expect(env.stats.syncAckCount).toBe(3);
         expect(reopened.repo.name).toBe(fixture.expected.repo_name);
       }
     } finally {
@@ -95,6 +98,32 @@ describe("wire-client integration over paired wire-mesh transport", () => {
       expect(env.stats.bulkFetchCount).toBe(0);
       expect(env.stats.inlineFetchCount).toBe(1);
       expect(loaded.pack.hasObject(fixture.expected.head_commit)).toBe(true);
+    } finally {
+      await env.close();
+    }
+  });
+
+  it("tolerates older host peers that return unsupported for sync.ack", async () => {
+    const fixture = loadGoldenFixture();
+    const env = await startGoldenWireMeshEnv({
+      fixture,
+      hubUrl: "wss://mock-legacy-ack.local/",
+      peerOnline: true,
+      rejectSyncAck: true,
+    });
+    const clientStorage = createMemoryStorage();
+    const clientIdentity = await createEs256Identity();
+
+    try {
+      const loaded = await inspectInviteRepository(env.onlineInvite, {
+        transport: env.clientTransport,
+        identity: clientIdentity,
+        storage: clientStorage,
+        requestTimeoutMs: 4_000,
+      });
+      expect(env.stats.syncAckCount).toBe(1);
+      expect(loaded.source).toBe("live-peer");
+      expect(loaded.repo.name).toBe(fixture.expected.repo_name);
     } finally {
       await env.close();
     }

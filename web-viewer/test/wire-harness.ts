@@ -233,6 +233,7 @@ export interface TestMeshEnv {
     redeemCount: number;
     bulkFetchCount: number;
     inlineFetchCount: number;
+    syncAckCount: number;
   };
   readonly close: () => Promise<void>;
 }
@@ -243,14 +244,16 @@ export async function startGoldenWireMeshEnv(options: Readonly<{
   useRealWebSocket?: boolean;
   peerOnline?: boolean;
   preferInlinePackFallback?: boolean;
+  rejectSyncAck?: boolean;
 }>): Promise<TestMeshEnv> {
   const {
     fixture,
     useRealWebSocket = false,
     peerOnline = true,
     preferInlinePackFallback = false,
+    rejectSyncAck = false,
   } = options;
-  const stats = { redeemCount: 0, bulkFetchCount: 0, inlineFetchCount: 0 };
+  const stats = { redeemCount: 0, bulkFetchCount: 0, inlineFetchCount: 0, syncAckCount: 0 };
 
   const hubIdentity = await createEs256Identity();
   const peerIdentity = await createEs256Identity();
@@ -525,6 +528,21 @@ export async function startGoldenWireMeshEnv(options: Readonly<{
             "repo-id": repoIdBytes,
             "commit-oid": requestedCommit,
             "attestations-cbor": matching,
+          });
+          return;
+        }
+
+        if (verb === "sync.ack") {
+          stats.syncAckCount += 1;
+          if (rejectSyncAck) {
+            await incoming.respond({ result: "error", code: "unsupported" });
+            return;
+          }
+          await incoming.respond({
+            result: "ok",
+            version: 1,
+            "repo-id": repoIdBytes,
+            acknowledged: true,
           });
           return;
         }

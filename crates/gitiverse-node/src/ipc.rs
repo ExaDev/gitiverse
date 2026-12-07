@@ -135,6 +135,9 @@ pub enum IpcRequest {
         https_launcher_base: Option<String>,
     },
     InviteList,
+    InviteStatus {
+        invite_id_hex: String,
+    },
     InviteRevoke {
         invite_id_hex: String,
     },
@@ -328,6 +331,11 @@ pub enum IpcPayload {
     Tokens(Vec<StoredTokenRecord>),
     InviteCreated(InviteCreateResult),
     Invites(Vec<InviteRecord>),
+    InviteStatus {
+        record: InviteRecord,
+        received_by: Vec<ActorId>,
+        active_outbound_transfers: usize,
+    },
     InviteRevoked(InviteRecord),
     InviteRedeemed(InviteRedeemResult),
     Issue(IssueState),
@@ -1005,6 +1013,17 @@ pub async fn execute_ipc_request(
                 .await?,
         )),
         IpcRequest::InviteList => Ok(IpcPayload::Invites(runtime.invites.list().await?)),
+        IpcRequest::InviteStatus { invite_id_hex } => {
+            let record =
+                runtime.invites.get(&invite_id_hex).await?.ok_or_else(|| {
+                    NodeError::NotFound(format!("invite {invite_id_hex} not found"))
+                })?;
+            Ok(IpcPayload::InviteStatus {
+                record,
+                received_by: runtime.invite_received_by(&invite_id_hex),
+                active_outbound_transfers: runtime.active_outbound_transfers(),
+            })
+        }
         IpcRequest::InviteRevoke { invite_id_hex } => Ok(IpcPayload::InviteRevoked(
             runtime.revoke_invite(&invite_id_hex).await?,
         )),

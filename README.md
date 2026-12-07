@@ -2,21 +2,21 @@
 
 Decentralised peer-to-peer Git forge built on `wire-mesh`.
 
-`gitiverse` is built for developers and teams who want private peer-to-peer Git hosting, CRDT-backed issues and pull requests, cryptographically signed CI check attestations, and a zero-trust browser viewer without operating a central Git server. Every node runs the same daemon, speaks standard Git via `git-remote-gitiverse`, and synchronises over mutual-TLS `wire-mesh` connections or encrypted `HubMailbox` store-and-forward relays.
+`gitiverse` is built for developers and teams who want private peer-to-peer Git hosting, CRDT-backed issues and pull requests, cryptographically signed CI check attestations, and a zero-trust browser viewer without operating a central Git server. Nodes share and sync on demand without leaving a background daemon running, speak standard Git via `git-remote-gitiverse`, and connect over mutual-TLS `wire-mesh` connections or encrypted `HubMailbox` store-and-forward relays, with an optional background daemon for continuous hosting and the local Web UI.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   dev["Developer CLI (gitiverse + git-remote-gitiverse)"]
-  daemon["Local Node Daemon (mTLS 9418, Web UI 127.0.0.1:9420)"]
-  peer["Collaborator Daemon (Direct mTLS / Tailscale / LAN)"]
+  node["Ephemeral P2P Node / Optional Background Daemon (mTLS 9418, Web UI 127.0.0.1:9420)"]
+  peer["Collaborator Node (Direct mTLS / Tailscale / LAN)"]
   hub["wire-mesh Relay Hub (wss://mesh.exadev.io/ + HubMailbox)"]
   browser["Zero-Trust Browser Viewer (GitHub Pages /gitiverse/open/)"]
 
-  dev <-->|"Unix IPC 0600"| daemon
-  daemon <-->|"Direct mTLS Sync"| peer
-  daemon <-->|"WSS Relay + Encrypted Bundles"| hub
+  dev <-->|"In-process or Unix IPC 0600"| node
+  node <-->|"Direct mTLS Sync"| peer
+  node <-->|"WSS Relay + Encrypted Bundles"| hub
   browser <-->|"WSS Invite Redeem + core/bulk + Encrypted Mailbox"| hub
 ```
 
@@ -78,17 +78,19 @@ cargo install --locked --path crates/gitiverse
 
 Share any committed Git repository in one command, inspect it immediately in a browser, and let peers clone it with full Git history.
 
-1. Run `gitiverse share` inside any committed Git repository (this automatically starts a background daemon if none is running):
+1. Run `gitiverse share` inside any committed Git repository. When no background daemon is running, it stays live in the foreground until invited recipients finish receiving the repository and then exits automatically without leaving a background process behind. Press `d` while waiting to hand the session over to a background daemon, or pass `--detach` (`-d`) to hand over immediately:
 
 ```sh
 gitiverse share
 # Or grant push access with a human-readable expiry:
 gitiverse share --cap write --expires 12h
+# Or hand over immediately to a background daemon:
+gitiverse share --detach
 ```
 
-2. Open the printed `https://exadev.github.io/gitiverse/open#<payload>` URL in any browser to inspect the repository without installing `gitiverse`. The viewer renders invite metadata locally on load, waits for you to click **Inspect in browser** before touching the network, verifies the manifest, signed refs, commit tree, issues, pull requests, and CI checks in-browser, and caches the redeemed credential in IndexedDB so reloads do not re-spend single-use links.
+2. Open the printed `https://exadev.github.io/gitiverse/open#<payload>` URL in any browser to inspect the repository without installing `gitiverse`. The viewer renders invite metadata locally on load, waits for you to click **Inspect in browser** before touching the network, verifies the manifest, signed refs, commit tree, issues, pull requests, and CI checks in-browser, caches the redeemed credential in IndexedDB so reloads do not re-spend single-use links, and acknowledges completion (`sync.ack`) so a foreground `gitiverse share` sender knows delivery finished.
 
-3. Or accept and clone the repository in a terminal on another machine:
+3. Or accept and clone the repository in a terminal on another machine (`join`, `clone`, `repo sync`, and plain `git` commands all work without a running daemon, and automatically reuse one if present):
 
 ```sh
 gitiverse join 'https://exadev.github.io/gitiverse/open#<payload>' [DEST]
@@ -100,7 +102,7 @@ gitiverse clone 'gitiverse://invite#<payload>' [DEST]
 
 ### Invites, Capabilities, and Revocation
 
-When run inside a Git working tree without `--repo` (which takes `gitiverse:<repo-hex>`), `gitiverse share` creates a private repository (or reuses an existing `gitiverse` remote idempotently unless `--new` is passed), configures the `gitiverse` remote (`--remote <NAME>` or `--no-remote`), sets `lfs.locksverify false` where appropriate so `git-lfs` never stalls pushes, pushes all local branches and tags, and publishes an encrypted offline snapshot to connected `HubMailbox` relays unless `--no-offline` is passed. Pass `--verbose` (`-v`) to print the invite ID, local Web UI link, and raw `gitiverse://` URI.
+When run inside a Git working tree without `--repo` (which takes `gitiverse:<repo-hex>`), `gitiverse share` creates a private repository (or reuses an existing `gitiverse` remote idempotently unless `--new` is passed), configures the `gitiverse` remote (`--remote <NAME>` or `--no-remote`), sets `lfs.locksverify false` where appropriate so `git-lfs` never stalls pushes, pushes all local branches and tags, and publishes an encrypted offline snapshot to connected `HubMailbox` relays unless `--no-offline` or `--offline` is passed. In daemonless mode, `gitiverse share` waits until `--max-uses` recipients finish receiving the repository (`d` hands over cleanly to a background daemon, `Ctrl+C` cancels), while `--wait` (`-w`) also waits for receipt when delegating to an already-running daemon. Pass `--verbose` (`-v`) to print the invite ID, local Web UI link, and raw `gitiverse://` URI, or `--offline` (`GITIVERSE_OFFLINE=1`) to prepare local state without touching the network.
 
 Collaborators can only re-share repositories if granted `--delegations <N>` (`1` for live re-sharing, `2` to permit publishing offline mailbox invites), and delegated non-maintainer users must pass `--cap` matching the exact capability granted in their invitation (for example `gitiverse share --cap write` when invited with `--cap write --delegations 1`, because `gitiverse share` defaults to `--cap read` and a `write` token does not authorise minting a `read` invite):
 
@@ -111,6 +113,10 @@ gitiverse share --cap write --delegations 1
 # Allow multi-use onboarding links or public repository discovery:
 gitiverse share --max-uses 5 --expires 7d
 gitiverse share --public
+
+# Share and wait when an optional background daemon is running, or create a purely local invite offline:
+gitiverse share --wait
+gitiverse share --offline --no-offline
 
 # Audit or revoke active invitations (propagates online and to offline HubMailboxes):
 gitiverse invite list
@@ -146,9 +152,9 @@ gitiverse open --accept 'gitiverse://invite#<payload>'
 
 The repository also includes a native Swift universal (`arm64` + `x86_64`) handler bundle source under [macos/GitiverseHandler/](macos/GitiverseHandler/), built on every CI run. Signed and notarised Homebrew Cask builds are tracked separately in [issue #5](https://github.com/ExaDev/gitiverse/issues/5).
 
-### Daemon Configuration, Custom Homes, and Local Web UI
+### Optional Daemon Configuration, Custom Homes, and Local Web UI
 
-By default the daemon generates an identity in `$GITIVERSE_HOME` (default `~/.local/share/gitiverse`), listens for mTLS peers on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, enables Tailscale and UDP LAN discovery (`47777`), and serves the local Web UI on `http://127.0.0.1:9420/`.
+Commands run without a background daemon by default, starting temporary in-process networking when needed and reusing an already-running daemon socket automatically whenever present. Run `gitiverse daemon start` when you want continuous peer hosting, periodic background sync, a persistent direct mTLS endpoint, or the local Web UI on `http://127.0.0.1:9420/`. By default a node stores its identity and data in `$GITIVERSE_HOME` (default `~/.local/share/gitiverse`), listens on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, and enables Tailscale and UDP LAN discovery (`47777`):
 
 ```sh
 # Start detached background daemon logging to <home>/daemon.log:
@@ -175,7 +181,7 @@ gitiverse init --hub wss://hub.example.com/
 gitiverse daemon start --background
 ```
 
-Keep `GITIVERSE_HOME` exported in your shell whenever running plain `git` commands (`git clone`, `git fetch`, `git push`) against a custom home directory so the `git-remote-gitiverse` helper connects to that daemon rather than `~/.local/share/gitiverse`.
+Keep `GITIVERSE_HOME` exported in your shell whenever running plain `git` commands (`git clone`, `git fetch`, `git push`) against a custom home directory so `git-remote-gitiverse` uses that node home (connecting to its running daemon if present, or starting a temporary in-process peer session otherwise; pass `--offline` or set `GITIVERSE_OFFLINE=1` to inspect or update only local `$GITIVERSE_HOME` state without network dials).
 
 ### Manual Git Remote Workflow and Direct Peers
 
