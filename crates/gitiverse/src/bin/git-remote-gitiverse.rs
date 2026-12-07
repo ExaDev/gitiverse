@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gitiverse_core::{ActorId, RepoId};
 use gitiverse_git::{CliGitStore, GitStore, Oid, build_pack, is_ancestor, quarantine_index_pack};
 use gitiverse_node::{
-    IpcPayload, IpcRequest, IpcResponse, NodeConfig, NodeError, NodeRuntime, RefUpdateWire,
-    execute_ipc_request, resolve_data_dir, send_request_home,
+    EphemeralHandle, EphemeralOptions, IpcPayload, IpcRequest, IpcResponse, NodeConfig, NodeDaemon,
+    NodeError, NodeRuntime, PersistentIdentity, RefUpdateWire, execute_ipc_request,
+    resolve_data_dir, send_request_home,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,36 +84,141 @@ fn resolve_git_dir() -> Result<PathBuf, NodeError> {
     }
 }
 
-async fn call_node(data_dir: &Path, req: IpcRequest) -> Result<IpcPayload, NodeError> {
-    match send_request_home(data_dir, &req).await {
-        Ok(IpcResponse::Ok { payload }) => Ok(*payload),
-        Ok(IpcResponse::Error { code, message }) => {
-            Err(NodeError::Ipc(format!("{code}: {message}")))
-        }
-        Err(err) => {
-            if !data_dir.join("identity").exists() {
-                return Err(err);
-            }
-            let cfg = NodeConfig::load_or_default(data_dir)?;
-            let sock = cfg.resolved_socket_path();
-            let runtime = NodeRuntime::open(cfg).await?;
-            execute_ipc_request(&runtime, req, None, &sock).await
-        }
-    }
+enum RemoteClientBackend {
+    Daemon {
+        data_dir: PathBuf,
+    },
+    Offline {
+        runtime: Arc<NodeRuntime>,
+        socket_path: PathBuf,
+    },
+    Ephemeral {
+        handle: Box<EphemeralHandle>,
+        socket_path: PathBuf,
+    },
 }
 
-async fn ensure_peer_connected(data_dir: &Path, target: &ParsedTarget) -> Result<(), NodeError> {
-    if let Some(addr) = &target.peer_addr {
-        let _ = call_node(
-            data_dir,
-            IpcRequest::PeerConnect {
-                address: addr.clone(),
-                expected_peer: target.peer_actor,
-            },
-        )
-        .await?;
+struct RemoteNodeClient {
+    backend: Option<RemoteClientBackend>,
+    connected_peers: BTreeSet<String>,
+    dialed_repos: BTreeSet<RepoId>,
+}
+
+impl RemoteNodeClient {
+    fn new() -> Self {
+        Self {
+            backend: None,
+            connected_peers: BTreeSet::new(),
+            dialed_repos: BTreeSet::new(),
+        }
     }
-    Ok(())
+
+    async fn ensure_backend(&mut self) -> Result<&RemoteClientBackend, NodeError> {
+        if let Some(ref backend) = self.backend {
+            return Ok(backend);
+        }
+        let data_dir = resolve_data_dir(None)?;
+        if matches!(
+            send_request_home(&data_dir, &IpcRequest::Ping).await,
+            Ok(IpcResponse::Ok { .. })
+        ) {
+            return Ok(self
+                .backend
+                .insert(RemoteClientBackend::Daemon { data_dir }));
+        }
+
+        let offline = std::env::var("GITIVERSE_OFFLINE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if offline {
+            if !data_dir.join("identity").exists() {
+                return Err(NodeError::Ipc(format!(
+                    "gitiverse node home {} is not initialised yet",
+                    data_dir.display()
+                )));
+            }
+            let cfg = NodeConfig::load_or_default(&data_dir)?;
+            let socket_path = cfg.resolved_socket_path();
+            let runtime = NodeRuntime::open(cfg).await?;
+            return Ok(self.backend.insert(RemoteClientBackend::Offline {
+                runtime,
+                socket_path,
+            }));
+        }
+
+        std::fs::create_dir_all(&data_dir)?;
+        let _ = PersistentIdentity::load_or_generate(&data_dir)?;
+        let cfg = NodeConfig::load_or_init_interactive(&data_dir)?;
+        let socket_path = cfg.resolved_socket_path();
+        let handle = NodeDaemon::start_ephemeral(cfg, EphemeralOptions::outbound_only()).await?;
+        Ok(self.backend.insert(RemoteClientBackend::Ephemeral {
+            handle: Box::new(handle),
+            socket_path,
+        }))
+    }
+
+    async fn call(&mut self, req: IpcRequest) -> Result<IpcPayload, NodeError> {
+        match self.ensure_backend().await? {
+            RemoteClientBackend::Daemon { data_dir } => {
+                match send_request_home(data_dir, &req).await? {
+                    IpcResponse::Ok { payload } => Ok(*payload),
+                    IpcResponse::Error { code, message } => {
+                        Err(NodeError::Ipc(format!("{code}: {message}")))
+                    }
+                }
+            }
+            RemoteClientBackend::Offline {
+                runtime,
+                socket_path,
+            } => execute_ipc_request(runtime, req, None, socket_path).await,
+            RemoteClientBackend::Ephemeral {
+                handle,
+                socket_path,
+            } => execute_ipc_request(&handle.runtime, req, None, socket_path).await,
+        }
+    }
+
+    async fn ensure_peer_connected(&mut self, target: &ParsedTarget) -> Result<(), NodeError> {
+        self.ensure_backend().await?;
+        if let Some(addr) = &target.peer_addr {
+            let key = format!(
+                "{}@{addr}",
+                target
+                    .peer_actor
+                    .map_or_else(String::new, |actor| actor.to_string())
+            );
+            if self.connected_peers.insert(key) {
+                let _ = self
+                    .call(IpcRequest::PeerConnect {
+                        address: addr.clone(),
+                        expected_peer: target.peer_actor,
+                    })
+                    .await?;
+            }
+        }
+        if let Some(RemoteClientBackend::Ephemeral { handle, .. }) = self.backend.as_ref() {
+            if let Some(actor) = target.peer_actor {
+                let _ = handle.runtime.ensure_route_for_peer(&actor).await;
+            } else if self.dialed_repos.insert(target.repo_id) {
+                handle
+                    .runtime
+                    .dial_known_peers_for_repo(&target.repo_id)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(RemoteClientBackend::Ephemeral { handle, .. }) = self.backend.take() {
+            handle
+                .runtime
+                .wait_for_outbound_transfers(Duration::from_secs(5))
+                .await;
+            handle.shutdown().await;
+        } else {
+            self.backend = None;
+        }
+    }
 }
 
 #[tokio::main]
@@ -162,6 +270,19 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), NodeError> {
+    let mut client = RemoteNodeClient::new();
+    let res = run_helper_stdio_inner(remote_name, url, reader, writer, &mut client).await;
+    client.shutdown().await;
+    res
+}
+
+async fn run_helper_stdio_inner<R: BufRead, W: Write>(
+    remote_name: &str,
+    url: &str,
+    reader: &mut R,
+    writer: &mut W,
+    client: &mut RemoteNodeClient,
+) -> Result<(), NodeError> {
     let mut target: Option<ParsedTarget> = None;
     let mut remote_refs: BTreeMap<String, String> = BTreeMap::new();
     let mut line = String::new();
@@ -210,18 +331,15 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                     t
                 }
             };
-            let data_dir = resolve_data_dir(None)?;
-            ensure_peer_connected(&data_dir, &parsed).await?;
-            let payload = call_node(
-                &data_dir,
-                IpcRequest::RepoRefs {
+            client.ensure_peer_connected(&parsed).await?;
+            let payload = client
+                .call(IpcRequest::RepoRefs {
                     repo_id: parsed.repo_id,
                     sync_if_missing: !for_push,
                     include_cobs: false,
                     peer: parsed.peer_actor,
-                },
-            )
-            .await?;
+                })
+                .await?;
             let IpcPayload::Refs { refs, .. } = payload else {
                 return Err(NodeError::Ipc("unexpected response to RepoRefs".to_owned()));
             };
@@ -299,18 +417,15 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
             let haves: Vec<String> = local_refs.values().map(|o| o.as_str().to_owned()).collect();
             let want_list: Vec<String> = wants.into_iter().collect();
 
-            let data_dir = resolve_data_dir(None)?;
-            ensure_peer_connected(&data_dir, &parsed).await?;
-            let payload = call_node(
-                &data_dir,
-                IpcRequest::RepoFetchPack {
+            client.ensure_peer_connected(&parsed).await?;
+            let payload = client
+                .call(IpcRequest::RepoFetchPack {
                     repo_id: parsed.repo_id,
                     wants: want_list,
                     haves,
                     peer: parsed.peer_actor,
-                },
-            )
-            .await?;
+                })
+                .await?;
             let IpcPayload::Pack { pack_bytes_hex, .. } = payload else {
                 return Err(NodeError::Ipc(
                     "unexpected response to RepoFetchPack".to_owned(),
@@ -422,18 +537,15 @@ async fn run_helper_stdio<R: BufRead, W: Write>(
                 } else {
                     build_pack(&git_dir, &want_oids, &have_oids).await?
                 };
-                let data_dir = resolve_data_dir(None)?;
-                ensure_peer_connected(&data_dir, &parsed).await?;
-                match call_node(
-                    &data_dir,
-                    IpcRequest::RepoPushPack {
+                client.ensure_peer_connected(&parsed).await?;
+                match client
+                    .call(IpcRequest::RepoPushPack {
                         repo_id: parsed.repo_id,
                         pack_bytes_hex: hex::encode(&pack_bytes),
                         updates: updates.clone(),
                         peer: parsed.peer_actor,
-                    },
-                )
-                .await
+                    })
+                    .await
                 {
                     Ok(IpcPayload::PushResult { .. }) => {
                         for u in &updates {

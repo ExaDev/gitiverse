@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, broadcast, oneshot, watch};
 use wire_mesh_core::adapters::{FsStorage, NodeIdentity, SystemClock, TlsTransport, WsTransport};
 use wire_mesh_core::domain::BulkSource;
 use wire_mesh_core::domain::bulk::{
@@ -156,6 +156,50 @@ pub struct InviteRedeemResult {
     pub capability: String,
     pub peer_actor: ActorId,
     pub redeemed_via: String,
+}
+
+/// Asynchronous peer and transfer lifecycle events emitted by [`NodeRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeEvent {
+    InviteRedeemed {
+        repo_id: RepoId,
+        invite_id_hex: String,
+        peer: ActorId,
+        uses: u32,
+        max_uses: u32,
+    },
+    PackSent {
+        repo_id: RepoId,
+        peer: ActorId,
+    },
+    CobSynced {
+        repo_id: RepoId,
+        kind: String,
+        peer: Option<ActorId>,
+    },
+    ChecksListed {
+        repo_id: RepoId,
+        commit_oid: String,
+        peer: Option<ActorId>,
+    },
+    SyncAck {
+        repo_id: RepoId,
+        invite_id_hex: Option<String>,
+        peer: Option<ActorId>,
+    },
+}
+
+struct OutboundTransferGuard {
+    runtime: Arc<NodeRuntime>,
+}
+
+impl Drop for OutboundTransferGuard {
+    fn drop(&mut self) {
+        self.runtime
+            .active_outbound_transfers
+            .fetch_sub(1, Ordering::AcqRel);
+        self.runtime.transfer_notify.notify_waiters();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +355,10 @@ pub struct NodeRuntime {
     push_bulk_waiters: StdMutex<HashMap<TransferId, oneshot::Sender<BulkReceiveResult>>>,
     applied_mailbox_repos: StdMutex<BTreeSet<(DeviceId, RepoId)>>,
     data_log_lock: AsyncMutex<()>,
+    events_tx: broadcast::Sender<NodeEvent>,
+    active_outbound_transfers: AtomicUsize,
+    transfer_notify: Arc<Notify>,
+    invite_receipts: StdMutex<HashMap<String, BTreeSet<ActorId>>>,
 }
 
 impl NodeRuntime {
@@ -338,6 +386,8 @@ impl NodeRuntime {
         );
         let bulk_receiver = BulkReceiver::new(storage_dyn);
 
+        let (events_tx, _) = broadcast::channel(256);
+
         Ok(Arc::new(Self {
             config: RwLock::new(config),
             identity,
@@ -360,6 +410,10 @@ impl NodeRuntime {
             push_bulk_waiters: StdMutex::new(HashMap::new()),
             applied_mailbox_repos: StdMutex::new(BTreeSet::new()),
             data_log_lock: AsyncMutex::new(()),
+            events_tx,
+            active_outbound_transfers: AtomicUsize::new(0),
+            transfer_notify: Arc::new(Notify::new()),
+            invite_receipts: StdMutex::new(HashMap::new()),
         }))
     }
 
@@ -378,6 +432,143 @@ impl NodeRuntime {
     /// Wakes the background sync loop to pull updates across known repository peers and mailboxes.
     pub fn trigger_background_sync(&self) {
         self.sync_notify.notify_one();
+    }
+
+    fn emit_event(&self, event: NodeEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    /// Subscribes to peer, pack transfer, and sync acknowledgement lifecycle events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns the number of currently running outbound bulk pack transfers.
+    pub fn active_outbound_transfers(&self) -> usize {
+        self.active_outbound_transfers.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for all currently running outbound bulk transfers to finish.
+    pub async fn wait_for_outbound_transfers(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.transfer_notify.notified();
+            if self.active_outbound_transfers() == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn record_invite_receipt(&self, invite_id_hex: &str, actor: ActorId) {
+        let mut receipts = self
+            .invite_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = receipts
+            .entry(invite_id_hex.to_owned())
+            .or_default()
+            .insert(actor);
+    }
+
+    /// Returns peers that have acknowledged completing sync for `invite_id_hex` during this runtime.
+    pub fn invite_received_by(&self, invite_id_hex: &str) -> Vec<ActorId> {
+        let receipts = self
+            .invite_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        receipts
+            .get(invite_id_hex)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Ensures an active route exists for `target`, dialling persisted peer addresses and awaiting hub adverts when needed.
+    pub async fn ensure_route_for_peer(self: &Arc<Self>, target: &ActorId) -> Option<PeerRoute> {
+        if let Some(route) = self.resolve_route(target).await {
+            return Some(route);
+        }
+        if let Ok(Some(rec)) = self.peers.get(target).await {
+            for addr in rec.addresses {
+                if addr.trim().is_empty() {
+                    continue;
+                }
+                if matches!(
+                    tokio::time::timeout(
+                        AUTO_DIAL_TIMEOUT,
+                        self.connect_peer(&addr, Some(*target)),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) && let Some(route) = self.resolve_route(target).await
+                {
+                    return Some(route);
+                }
+            }
+        }
+        if !self.hub_sessions.read().await.is_empty() {
+            for _ in 0..30 {
+                if let Some(route) = self.resolve_route(target).await {
+                    return Some(route);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.resolve_route(target).await
+    }
+
+    /// Concurrently dials persisted direct addresses for known collaborators on `repo_id` (capped at 3 seconds).
+    pub async fn dial_known_peers_for_repo(self: &Arc<Self>, repo_id: &RepoId) {
+        let own_actor = self.actor_id();
+        let mut targets = self.collect_repo_peer_targets(repo_id).await;
+        if targets.is_empty()
+            && let Ok(known) = self.peers.list().await
+        {
+            targets = known
+                .into_iter()
+                .map(|p| p.actor_id)
+                .filter(|id| *id != own_actor)
+                .collect();
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for target in targets {
+            if self.resolve_route(&target).await.is_some() {
+                continue;
+            }
+            let Ok(Some(rec)) = self.peers.get(&target).await else {
+                continue;
+            };
+            if rec.addresses.is_empty() {
+                continue;
+            }
+            let rt = Arc::clone(self);
+            set.spawn(async move {
+                for addr in rec.addresses {
+                    if addr.trim().is_empty() {
+                        continue;
+                    }
+                    if matches!(
+                        tokio::time::timeout(
+                            AUTO_DIAL_TIMEOUT,
+                            rt.connect_peer(&addr, Some(target)),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    ) {
+                        break;
+                    }
+                }
+            });
+        }
+        if !set.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                while set.join_next().await.is_some() {}
+            })
+            .await;
+        }
     }
 
     /// Builds a [`HandlerRegistry`] bound to `direct_bulk_conn` (and optional relayed link state for hub sessions).
@@ -669,6 +860,13 @@ impl NodeRuntime {
                     let _ = rt.publish_private_update_to_mailboxes(&repo_id).await;
                 });
             }
+            self.emit_event(NodeEvent::InviteRedeemed {
+                repo_id,
+                invite_id_hex: record.invite_id_hex.clone(),
+                peer: caller_actor,
+                uses: record.uses,
+                max_uses: record.max_uses,
+            });
             return ManageOutcome::Ok(
                 GitiverseResponse::InviteRedeem {
                     repo_id,
@@ -762,6 +960,12 @@ impl NodeRuntime {
             } => {
                 let pack_bytes = self.repos.build_pack(&repo_id, &wants, &haves).await?;
                 let refs = self.repos.list_refs(&repo_id, None).await?;
+                if let Some(dev) = caller {
+                    self.emit_event(NodeEvent::PackSent {
+                        repo_id,
+                        peer: ActorId(dev),
+                    });
+                }
                 Ok(GitiverseResponse::PackFetch {
                     repo_id,
                     pack_bytes,
@@ -806,6 +1010,11 @@ impl NodeRuntime {
                     .repos
                     .export_cob_ops(&repo_id, &kind, object_id.as_deref(), &have_tips)
                     .await?;
+                self.emit_event(NodeEvent::CobSynced {
+                    repo_id,
+                    kind: kind.clone(),
+                    peer: caller.map(ActorId),
+                });
                 Ok(GitiverseResponse::CobSync {
                     repo_id,
                     kind,
@@ -819,6 +1028,11 @@ impl NodeRuntime {
             } => {
                 let list = self.repos.list_attestations(&repo_id, &commit_oid).await?;
                 let attestations_cbor = list.into_iter().map(|a| a.encode_cbor()).collect();
+                self.emit_event(NodeEvent::ChecksListed {
+                    repo_id,
+                    commit_oid: commit_oid.clone(),
+                    peer: caller.map(ActorId),
+                });
                 Ok(GitiverseResponse::ChecksList {
                     repo_id,
                     commit_oid,
@@ -846,6 +1060,38 @@ impl NodeRuntime {
                 Ok(GitiverseResponse::ChecksAttest {
                     repo_id,
                     accepted: true,
+                })
+            }
+            GitiverseRequest::SyncAck { repo_id, invite_id } => {
+                if let Some(dev) = caller {
+                    let actor = ActorId(dev);
+                    if let Some(ref id) = invite_id {
+                        if self
+                            .invites
+                            .get(id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.repo_id == repo_id)
+                        {
+                            self.record_invite_receipt(id, actor);
+                        }
+                    } else if let Ok(all) = self.invites.list().await {
+                        for rec in all {
+                            if rec.repo_id == repo_id && rec.redeemed_by.contains(&actor) {
+                                self.record_invite_receipt(&rec.invite_id_hex, actor);
+                            }
+                        }
+                    }
+                }
+                self.emit_event(NodeEvent::SyncAck {
+                    repo_id,
+                    invite_id_hex: invite_id,
+                    peer: caller.map(ActorId),
+                });
+                Ok(GitiverseResponse::SyncAck {
+                    repo_id,
+                    acknowledged: true,
                 })
             }
             GitiverseRequest::InviteRedeem { .. } => Err(NodeError::InvalidInput(
@@ -1026,9 +1272,15 @@ impl NodeRuntime {
             let Some(route) = route else {
                 return error_outcome("transport", "no active route to send bulk fetch response");
             };
+            self.active_outbound_transfers
+                .fetch_add(1, Ordering::AcqRel);
+            let guard = OutboundTransferGuard {
+                runtime: Arc::clone(self),
+            };
             let rt = Arc::clone(self);
             tokio::spawn(async move {
-                let _ = rt
+                let _guard = guard;
+                let send_ok = rt
                     .send_bulk_payload(
                         &route,
                         transfer_id,
@@ -1037,7 +1289,19 @@ impl NodeRuntime {
                         pack_bytes,
                         None,
                     )
-                    .await;
+                    .await
+                    .is_ok();
+                if send_ok {
+                    rt.emit_event(NodeEvent::PackSent {
+                        repo_id,
+                        peer: ActorId(target_device),
+                    });
+                }
+            });
+        } else {
+            self.emit_event(NodeEvent::PackSent {
+                repo_id,
+                peer: ActorId(target_device),
             });
         }
 
@@ -2451,6 +2715,17 @@ impl NodeRuntime {
         repo_id: RepoId,
         explicit_token: Option<CoseSign1>,
     ) -> Result<EffectiveRepoState, NodeError> {
+        self.sync_from_route_inner(route, repo_id, explicit_token, None)
+            .await
+    }
+
+    async fn sync_from_route_inner(
+        &self,
+        route: &PeerRoute,
+        repo_id: RepoId,
+        explicit_token: Option<CoseSign1>,
+        ack_invite_id: Option<&str>,
+    ) -> Result<EffectiveRepoState, NodeError> {
         let read_token = self
             .find_token_for(&repo_id, RepoAction::Read, explicit_token)
             .await?;
@@ -2744,6 +3019,21 @@ impl NodeRuntime {
                 }
             }
         }
+
+        // Best-effort sync acknowledgement so foreground `gitiverse share` knows receipt completed cleanly.
+        let ack_req = GitiverseRequest::SyncAck {
+            repo_id,
+            invite_id: ack_invite_id.map(str::to_owned),
+        };
+        let _ = self
+            .send_manage_with_timeout(
+                route,
+                ack_req.to_manage_command(),
+                repo_scope(&repo_id),
+                read_token,
+                Duration::from_secs(2),
+            )
+            .await;
 
         self.repos.effective_state(&repo_id).await
     }
@@ -3055,10 +3345,24 @@ impl NodeRuntime {
         preferred_peer: Option<ActorId>,
         explicit_token: Option<CoseSign1>,
     ) -> Result<EffectiveRepoState, NodeError> {
+        self.sync_repo_inner(repo_id, preferred_peer, explicit_token, None)
+            .await
+    }
+
+    async fn sync_repo_inner(
+        &self,
+        repo_id: RepoId,
+        preferred_peer: Option<ActorId>,
+        explicit_token: Option<CoseSign1>,
+        ack_invite_id: Option<&str>,
+    ) -> Result<EffectiveRepoState, NodeError> {
         if let Some(peer) = preferred_peer {
             let before_sync = self.repo_mailbox_snapshot(&repo_id).await;
             if let Some(route) = self.resolve_route(&peer).await {
-                match self.sync_from_route(&route, repo_id, explicit_token).await {
+                match self
+                    .sync_from_route_inner(&route, repo_id, explicit_token, ack_invite_id)
+                    .await
+                {
                     Ok(state) => {
                         let _ = self.repos.record_repo_peer(&repo_id, peer).await;
                         return Ok(state);
@@ -3112,7 +3416,9 @@ impl NodeRuntime {
                     let mut sync_res: Option<Result<EffectiveRepoState, NodeError>> = None;
                     let mut synced_ok = false;
                     if let Some(route) = self.resolve_route(&peer_id).await {
-                        let res = self.sync_from_route(&route, repo_id, token_clone).await;
+                        let res = self
+                            .sync_from_route_inner(&route, repo_id, token_clone, ack_invite_id)
+                            .await;
                         if res.is_ok() {
                             let _ = self.repos.record_repo_peer(&repo_id, peer_id).await;
                             synced_ok = true;
@@ -3274,7 +3580,10 @@ impl NodeRuntime {
             for (peer, route) in direct_routes {
                 let token_clone = explicit_token.clone();
                 direct_futs.push(Box::pin(async move {
-                    match self.sync_from_route(&route, repo_id, token_clone).await {
+                    match self
+                        .sync_from_route_inner(&route, repo_id, token_clone, ack_invite_id)
+                        .await
+                    {
                         Ok(st) => Some((peer, st)),
                         Err(_) => None,
                     }
@@ -3322,7 +3631,10 @@ impl NodeRuntime {
                     for (peer, route) in responders {
                         let token_clone = explicit_token.clone();
                         sync_futs.push(Box::pin(async move {
-                            match self.sync_from_route(&route, repo_id, token_clone).await {
+                            match self
+                                .sync_from_route_inner(&route, repo_id, token_clone, ack_invite_id)
+                                .await
+                            {
                                 Ok(st) => Some((peer, st)),
                                 Err(_) => None,
                             }
@@ -4062,8 +4374,14 @@ impl NodeRuntime {
                             .repos
                             .record_repo_peer(&payload.repo_id, payload.peer_actor)
                             .await;
+                        let ack_invite_id = payload.invite_id_hex();
                         let repo = self
-                            .sync_repo(payload.repo_id, Some(payload.peer_actor), Some(token))
+                            .sync_repo_inner(
+                                payload.repo_id,
+                                Some(payload.peer_actor),
+                                Some(token),
+                                Some(ack_invite_id.as_str()),
+                            )
                             .await?;
                         return Ok(InviteRedeemResult {
                             repo,

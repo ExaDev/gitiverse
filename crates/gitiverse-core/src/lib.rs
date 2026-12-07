@@ -23,7 +23,8 @@ pub use policy::{
 pub use protocol::{
     GitiverseRequest, GitiverseResponse, PROTOCOL_VERSION, ProtocolError, RefUpdate,
     VERB_CHECKS_ATTEST, VERB_CHECKS_LIST, VERB_COB_SYNC, VERB_INVITE_REDEEM, VERB_PACK_FETCH,
-    VERB_PACK_PUSH, VERB_REFS_LIST, VERB_REFS_UPDATE, VERB_REPO_INFO, required_action_for_verb,
+    VERB_PACK_PUSH, VERB_REFS_LIST, VERB_REFS_UPDATE, VERB_REPO_INFO, VERB_SYNC_ACK,
+    required_action_for_verb,
 };
 pub use repo::{MergePolicy, RepoError, RepoManifest, RepoVisibility, derive_repo_id};
 pub use sigrefs::{SigRefsError, SignedRefMap, SignedRefTracker, SignedRefs};

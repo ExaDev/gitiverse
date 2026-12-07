@@ -1,7 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::BTreeSet;
-use std::io::Write;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::process::Stdio;
@@ -15,14 +15,15 @@ use gitiverse::handler::{
 use gitiverse_ci::CheckStatus;
 use gitiverse_cob::{IssueStatus, OpId, VerdictKind};
 use gitiverse_core::{
-    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, InvitePayload, MergePolicy, RepoId,
-    RepoVisibility,
+    ActorId, CAP_CI, CAP_MAINTAIN, CAP_READ, CAP_WRITE, DEFAULT_HTTPS_LAUNCHER_BASE, InvitePayload,
+    MergePolicy, RepoId, RepoVisibility,
 };
 use gitiverse_node::{
-    DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, DaemonStatus, GITIVERSE_HOME_ENV,
-    InviteCreateResult, IpcPayload, IpcRequest, IpcResponse, NodeConfig, NodeDaemon, NodeError,
-    NodeRuntime, PersistentIdentity, execute_ipc_request, normalize_hub_url, parse_peer_address,
-    resolve_data_dir, send_request_home, start_web_server,
+    DEFAULT_INTERACTIVE_LISTEN_ADDR, DEFAULT_WEB_LISTEN_ADDR, DaemonStatus, EphemeralHandle,
+    EphemeralOptions, GITIVERSE_HOME_ENV, InviteCreateResult, IpcPayload, IpcRequest, IpcResponse,
+    NodeConfig, NodeDaemon, NodeError, NodeEvent, NodeRuntime, PersistentIdentity,
+    execute_ipc_request, normalize_hub_url, parse_peer_address, resolve_data_dir,
+    send_request_home, start_web_server,
 };
 use serde::Serialize;
 
@@ -43,6 +44,10 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Operate offline on local state without starting ephemeral network sessions.
+    #[arg(long, global = true, env = "GITIVERSE_OFFLINE")]
+    offline: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -158,7 +163,13 @@ struct ShareArgs {
     /// Print full technical identifiers and all invite link formats.
     #[arg(short, long)]
     verbose: bool,
-    /// Fail instead of starting the background daemon automatically when no daemon is running.
+    /// Hand over sharing to a persistent background daemon immediately instead of staying live in the foreground.
+    #[arg(short = 'd', long, conflicts_with = "wait")]
+    detach: bool,
+    /// Wait for the invite to be received even when a background daemon is already running.
+    #[arg(short = 'w', long)]
+    wait: bool,
+    /// Fail instead of starting the background daemon automatically when --detach is passed and no daemon is running.
     #[arg(long)]
     no_autostart: bool,
 }
@@ -656,6 +667,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), NodeError> {
     let data_dir = resolve_data_dir(cli.home.as_deref())?;
     let json = cli.json;
+    let offline = cli.offline;
 
     match cli.command {
         Command::Init(args) => {
@@ -708,7 +720,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             });
             Ok(())
         }
-        Command::Share(args) => handle_share(&data_dir, args, json).await,
+        Command::Share(args) => handle_share(&data_dir, args, json, offline).await,
         Command::Join(args) => {
             redeem_and_maybe_clone(
                 &data_dir,
@@ -717,6 +729,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 args.no_clone,
                 args.no_autostart,
                 json,
+                offline,
             )
             .await
         }
@@ -728,23 +741,43 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 args.peer,
                 args.no_autostart,
                 json,
+                offline,
             )
             .await
         }
         Command::Invite(args) => match args.action {
             InviteSubcommand::List => {
-                let payload = call_ipc(&data_dir, IpcRequest::InviteList, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::InviteList,
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             InviteSubcommand::Revoke { invite_id_hex } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::InviteRevoke { invite_id_hex }, true).await?;
+                let repo_id = lookup_invite_repo_id(&data_dir, &invite_id_hex).await;
+                let mode = match repo_id {
+                    Some(id) => EphemeralMode::Networked {
+                        repo_id: Some(id),
+                        peer: None,
+                    },
+                    None => EphemeralMode::HubOnly,
+                };
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::InviteRevoke { invite_id_hex },
+                    mode,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
         },
-        Command::Open(args) => handle_open(&data_dir, args, json).await,
+        Command::Open(args) => handle_open(&data_dir, args, json, offline).await,
         Command::InstallHandler => {
             let exe = std::env::current_exe()?;
             let bin = resolve_handler_binary_path(&exe);
@@ -844,7 +877,13 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
         }
         Command::Peer(args) => match args.action {
             PeerSubcommand::List => {
-                let payload = call_ipc(&data_dir, IpcRequest::PeerList, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::PeerList,
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -853,27 +892,32 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 address,
                 label,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::PeerAdd {
                         actor_id,
                         address,
                         label,
                     },
-                    true,
+                    EphemeralMode::LocalOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             PeerSubcommand::Connect { address, peer } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::PeerConnect {
                         address,
                         expected_peer: peer,
                     },
-                    false,
+                    EphemeralMode::Networked {
+                        repo_id: None,
+                        peer,
+                    },
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -889,7 +933,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 required_checks,
                 maintainers,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::RepoCreate {
                         name,
@@ -902,14 +946,21 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         },
                         maintainers,
                     },
-                    true,
+                    EphemeralMode::LocalOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             RepoSubcommand::List => {
-                let payload = call_ipc(&data_dir, IpcRequest::RepoList, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::RepoList,
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -925,7 +976,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 dest,
                 peer,
                 no_autostart,
-            } => handle_clone(&data_dir, target, dest, peer, no_autostart, json).await,
+            } => handle_clone(&data_dir, target, dest, peer, no_autostart, json, offline).await,
             RepoSubcommand::Sync {
                 repo_id,
                 peer,
@@ -935,14 +986,23 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                     Some(id) => id,
                     None => resolve_cwd_repo_id().await?,
                 };
-                let payload = call_ipc(
+                let mode = if publish_mailbox {
+                    EphemeralMode::HubOnly
+                } else {
+                    EphemeralMode::Networked {
+                        repo_id: Some(resolved_id),
+                        peer,
+                    }
+                };
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::RepoSync {
                         repo_id: resolved_id,
                         peer,
                         publish_mailbox,
                     },
-                    false,
+                    mode,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -950,13 +1010,14 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             }
             RepoSubcommand::Visibility { first, visibility } => {
                 let (resolved_id, vis) = parse_visibility_args(&first, visibility).await?;
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::RepoSetVisibility {
                         repo_id: resolved_id,
                         visibility: vis.into(),
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -965,13 +1026,14 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
             RepoSubcommand::Maintainer(m) => match m.action {
                 MaintainerSubcommand::Add { first, second } => {
                     let (resolved_id, actor_id) = parse_maintainer_args(&first, second).await?;
-                    let payload = call_ipc(
+                    let payload = call_ipc_or_ephemeral(
                         &data_dir,
                         IpcRequest::RepoAddMaintainer {
                             repo_id: resolved_id,
                             maintainer: actor_id,
                         },
-                        true,
+                        EphemeralMode::HubOnly,
+                        offline,
                     )
                     .await?;
                     print_payload(json, &payload);
@@ -979,13 +1041,14 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 }
                 MaintainerSubcommand::Remove { first, second } => {
                     let (resolved_id, actor_id) = parse_maintainer_args(&first, second).await?;
-                    let payload = call_ipc(
+                    let payload = call_ipc_or_ephemeral(
                         &data_dir,
                         IpcRequest::RepoRemoveMaintainer {
                             repo_id: resolved_id,
                             maintainer: actor_id,
                         },
-                        true,
+                        EphemeralMode::HubOnly,
+                        offline,
                     )
                     .await?;
                     print_payload(json, &payload);
@@ -1002,7 +1065,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 delegations,
                 store,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::TokenMint {
                         repo_id,
@@ -1012,7 +1075,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         delegations_remaining: delegations,
                         store_locally: store,
                     },
-                    true,
+                    EphemeralMode::LocalOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1025,7 +1089,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 expires_secs,
                 delegations,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::TokenGrant {
                         repo_id,
@@ -1034,15 +1098,24 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         expires_secs,
                         delegations_remaining: delegations,
                     },
-                    false,
+                    EphemeralMode::Networked {
+                        repo_id: Some(repo_id),
+                        peer: Some(bearer),
+                    },
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             TokenSubcommand::Revoke { token_id_hex } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::TokenRevoke { token_id_hex }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::TokenRevoke { token_id_hex },
+                    EphemeralMode::HubOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -1079,7 +1152,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 body,
                 labels,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::IssueOpen {
                         repo_id,
@@ -1087,20 +1160,32 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         body,
                         labels,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             IssueSubcommand::List { repo_id } => {
-                let payload = call_ipc(&data_dir, IpcRequest::IssueList { repo_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::IssueList { repo_id },
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             IssueSubcommand::Show { repo_id, issue_id } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::IssueShow { repo_id, issue_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::IssueShow { repo_id, issue_id },
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -1109,42 +1194,45 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 issue_id,
                 body,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::IssueComment {
                         repo_id,
                         issue_id,
                         body,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             IssueSubcommand::Close { repo_id, issue_id } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::IssueSetState {
                         repo_id,
                         issue_id,
                         status: IssueStatus::Closed,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             IssueSubcommand::Reopen { repo_id, issue_id } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::IssueSetState {
                         repo_id,
                         issue_id,
                         status: IssueStatus::Open,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1156,7 +1244,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 add,
                 remove,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::IssueLabel {
                         repo_id,
@@ -1164,7 +1252,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         add,
                         remove,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1183,7 +1272,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 let base_commit = match base_commit {
                     Some(c) => c,
                     None => {
-                        let refs_payload = call_ipc(
+                        let refs_payload = call_ipc_or_ephemeral(
                             &data_dir,
                             IpcRequest::RepoRefs {
                                 repo_id,
@@ -1191,7 +1280,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                                 include_cobs: false,
                                 peer: None,
                             },
-                            true,
+                            EphemeralMode::LocalOnly,
+                            offline,
                         )
                         .await?;
                         if let IpcPayload::Refs { refs, .. } = refs_payload {
@@ -1201,7 +1291,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         }
                     }
                 };
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::PrPropose {
                         repo_id,
@@ -1211,20 +1301,32 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         base_commit,
                         head_commit: head,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             PrSubcommand::List { repo_id } => {
-                let payload = call_ipc(&data_dir, IpcRequest::PrList { repo_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::PrList { repo_id },
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             PrSubcommand::Show { repo_id, pr_id } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::PrShow { repo_id, pr_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::PrShow { repo_id, pr_id },
+                    EphemeralMode::LocalOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -1236,7 +1338,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 commit,
                 body,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::PrComment {
                         repo_id,
@@ -1246,7 +1348,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         commit,
                         body,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1259,7 +1362,7 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 commit,
                 body,
             } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::PrReview {
                         repo_id,
@@ -1268,21 +1371,32 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         commit,
                         body,
                     },
-                    true,
+                    EphemeralMode::HubOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             PrSubcommand::Merge { repo_id, pr_id } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::PrMerge { repo_id, pr_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::PrMerge { repo_id, pr_id },
+                    EphemeralMode::HubOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             PrSubcommand::Close { repo_id, pr_id } => {
-                let payload =
-                    call_ipc(&data_dir, IpcRequest::PrClose { repo_id, pr_id }, true).await?;
+                let payload = call_ipc_or_ephemeral(
+                    &data_dir,
+                    IpcRequest::PrClose { repo_id, pr_id },
+                    EphemeralMode::HubOnly,
+                    offline,
+                )
+                .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
@@ -1294,7 +1408,15 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 signer,
                 push_to,
             } => {
-                let payload = call_ipc(
+                let mode = if push_to.is_some() {
+                    EphemeralMode::Networked {
+                        repo_id: Some(repo_id),
+                        peer: push_to,
+                    }
+                } else {
+                    EphemeralMode::LocalOnly
+                };
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::ChecksRun {
                         repo_id,
@@ -1302,20 +1424,22 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         signer,
                         push_to_peer: push_to,
                     },
-                    push_to.is_none(),
+                    mode,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
                 Ok(())
             }
             ChecksSubcommand::List { repo_id, commit } => {
-                let payload = call_ipc(
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::ChecksList {
                         repo_id,
                         commit_oid: commit,
                     },
-                    true,
+                    EphemeralMode::LocalOnly,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1331,7 +1455,15 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                 push_to,
             } => {
                 let zeros = "0".repeat(64);
-                let payload = call_ipc(
+                let mode = if push_to.is_some() {
+                    EphemeralMode::Networked {
+                        repo_id: Some(repo_id),
+                        peer: push_to,
+                    }
+                } else {
+                    EphemeralMode::LocalOnly
+                };
+                let payload = call_ipc_or_ephemeral(
                     &data_dir,
                     IpcRequest::ChecksAttest {
                         repo_id,
@@ -1342,7 +1474,8 @@ async fn run(cli: Cli) -> Result<(), NodeError> {
                         log_digest_hex: log_digest.unwrap_or(zeros),
                         push_to_peer: push_to,
                     },
-                    push_to.is_none(),
+                    mode,
+                    offline,
                 )
                 .await?;
                 print_payload(json, &payload);
@@ -1416,6 +1549,116 @@ fn enrich_ipc_error(err: NodeError) -> NodeError {
             ))
         }
         other => other,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EphemeralMode {
+    LocalOnly,
+    HubOnly,
+    Networked {
+        repo_id: Option<RepoId>,
+        peer: Option<ActorId>,
+    },
+}
+
+async fn ensure_local_runtime_config(data_dir: &Path) -> Result<NodeConfig, NodeError> {
+    std::fs::create_dir_all(data_dir)?;
+    let _ = PersistentIdentity::load_or_generate(data_dir)?;
+    NodeConfig::load_or_init_interactive(data_dir)
+}
+
+async fn lookup_invite_repo_id(data_dir: &Path, invite_id_hex: &str) -> Option<RepoId> {
+    if !data_dir.join("identity").exists() {
+        return None;
+    }
+    let cfg = NodeConfig::load_or_default(data_dir).ok()?;
+    let runtime = NodeRuntime::open(cfg).await.ok()?;
+    runtime
+        .invites
+        .get(invite_id_hex)
+        .await
+        .ok()
+        .flatten()
+        .map(|rec| rec.repo_id)
+}
+
+async fn call_ipc_or_ephemeral(
+    data_dir: &Path,
+    req: IpcRequest,
+    mode: EphemeralMode,
+    offline: bool,
+) -> Result<IpcPayload, NodeError> {
+    match send_request_home(data_dir, &req).await {
+        Ok(IpcResponse::Ok { payload }) => Ok(*payload),
+        Ok(IpcResponse::Error { code, message }) => {
+            Err(NodeError::Ipc(format!("{code}: {message}")))
+        }
+        Err(err) => {
+            if offline {
+                return match mode {
+                    EphemeralMode::LocalOnly | EphemeralMode::HubOnly => {
+                        if !data_dir.join("identity").exists() {
+                            return Err(enrich_ipc_error(err));
+                        }
+                        let cfg = NodeConfig::load_or_default(data_dir)?;
+                        let sock = cfg.resolved_socket_path();
+                        let runtime = NodeRuntime::open(cfg).await?;
+                        execute_ipc_request(&runtime, req, None, &sock).await
+                    }
+                    EphemeralMode::Networked { .. } => Err(NodeError::InvalidInput(
+                        "cannot run networked command while --offline / GITIVERSE_OFFLINE is set"
+                            .to_owned(),
+                    )),
+                };
+            }
+            match mode {
+                EphemeralMode::LocalOnly => {
+                    if !data_dir.join("identity").exists() {
+                        return Err(enrich_ipc_error(err));
+                    }
+                    let cfg = NodeConfig::load_or_default(data_dir)?;
+                    let sock = cfg.resolved_socket_path();
+                    let runtime = NodeRuntime::open(cfg).await?;
+                    execute_ipc_request(&runtime, req, None, &sock).await
+                }
+                EphemeralMode::HubOnly => {
+                    let cfg = ensure_local_runtime_config(data_dir).await?;
+                    let sock = cfg.resolved_socket_path();
+                    if cfg.upstream_hubs.is_empty() {
+                        let runtime = NodeRuntime::open(cfg).await?;
+                        return execute_ipc_request(&runtime, req, None, &sock).await;
+                    }
+                    let handle =
+                        NodeDaemon::start_ephemeral(cfg, EphemeralOptions::outbound_only()).await?;
+                    let res = execute_ipc_request(&handle.runtime, req, None, &sock).await;
+                    handle
+                        .runtime
+                        .wait_for_outbound_transfers(Duration::from_secs(5))
+                        .await;
+                    handle.shutdown().await;
+                    res
+                }
+                EphemeralMode::Networked { repo_id, peer } => {
+                    let cfg = ensure_local_runtime_config(data_dir).await?;
+                    let sock = cfg.resolved_socket_path();
+                    let handle =
+                        NodeDaemon::start_ephemeral(cfg, EphemeralOptions::outbound_only()).await?;
+                    if let Some(target_peer) = peer {
+                        let _ = handle.runtime.ensure_route_for_peer(&target_peer).await;
+                    } else if let Some(target_repo) = repo_id {
+                        handle.runtime.dial_known_peers_for_repo(&target_repo).await;
+                    }
+                    let res = execute_ipc_request(&handle.runtime, req, None, &sock).await;
+                    handle
+                        .runtime
+                        .wait_for_outbound_transfers(Duration::from_secs(5))
+                        .await;
+                    handle.shutdown().await;
+                    res
+                }
+            }
+        }
     }
 }
 
@@ -1648,15 +1891,22 @@ fn env_path_with_exe_dir() -> std::ffi::OsString {
     path_env
 }
 
-async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), NodeError> {
-    let output = tokio::process::Command::new("git")
-        .arg("clone")
+async fn run_git_clone(
+    data_dir: &Path,
+    url: &str,
+    dest: &Path,
+    offline_helper: bool,
+) -> Result<(), NodeError> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("clone")
         .arg(url)
         .arg(dest)
         .env("PATH", env_path_with_exe_dir())
-        .env(GITIVERSE_HOME_ENV, data_dir)
-        .output()
-        .await?;
+        .env(GITIVERSE_HOME_ENV, data_dir);
+    if offline_helper {
+        cmd.env("GITIVERSE_OFFLINE", "1");
+    }
+    let output = cmd.output().await?;
     if !output.status.success() {
         return Err(NodeError::Sync(format!(
             "git clone failed: {}",
@@ -1666,16 +1916,24 @@ async fn run_git_clone(data_dir: &Path, url: &str, dest: &Path) -> Result<(), No
     Ok(())
 }
 
-async fn run_git_push(data_dir: &Path, repo_root: &Path, url: &str) -> Result<(), NodeError> {
+async fn run_git_push(
+    data_dir: &Path,
+    repo_root: &Path,
+    url: &str,
+    offline_helper: bool,
+) -> Result<(), NodeError> {
     let path_env = env_path_with_exe_dir();
-    let branches_out = tokio::process::Command::new("git")
+    let mut branches_cmd = tokio::process::Command::new("git");
+    branches_cmd
         .arg("-C")
         .arg(repo_root)
         .args(["push", url, "--all"])
         .env("PATH", &path_env)
-        .env(GITIVERSE_HOME_ENV, data_dir)
-        .output()
-        .await?;
+        .env(GITIVERSE_HOME_ENV, data_dir);
+    if offline_helper {
+        branches_cmd.env("GITIVERSE_OFFLINE", "1");
+    }
+    let branches_out = branches_cmd.output().await?;
     if !branches_out.status.success() {
         return Err(NodeError::Sync(format!(
             "git push --all failed: {}",
@@ -1694,14 +1952,17 @@ async fn run_git_push(data_dir: &Path, repo_root: &Path, url: &str) -> Result<()
             .trim()
             .is_empty()
     {
-        let tags_out = tokio::process::Command::new("git")
+        let mut tags_cmd = tokio::process::Command::new("git");
+        tags_cmd
             .arg("-C")
             .arg(repo_root)
             .args(["push", url, "--tags"])
             .env("PATH", path_env)
-            .env(GITIVERSE_HOME_ENV, data_dir)
-            .output()
-            .await?;
+            .env(GITIVERSE_HOME_ENV, data_dir);
+        if offline_helper {
+            tags_cmd.env("GITIVERSE_OFFLINE", "1");
+        }
+        let tags_out = tags_cmd.output().await?;
         if !tags_out.status.success() {
             return Err(NodeError::Sync(format!(
                 "git push --tags failed: {}",
@@ -2032,13 +2293,186 @@ async fn handle_repo_info(data_dir: &Path, repo_id: RepoId, json: bool) -> Resul
     Ok(())
 }
 
-async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<(), NodeError> {
-    let expires_secs = match args.expires.as_deref() {
-        Some(raw) => parse_duration_secs(raw)?,
-        None => args.expires_secs,
-    };
-    ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
+#[derive(Clone, Copy)]
+enum ShareControl {
+    Detach,
+    Cancel,
+}
 
+struct TerminalRawGuard {
+    #[cfg(unix)]
+    saved_stty: Option<String>,
+}
+
+impl TerminalRawGuard {
+    fn enter() -> Self {
+        #[cfg(unix)]
+        {
+            if !std::io::stdin().is_terminal() {
+                return Self { saved_stty: None };
+            }
+            let Ok(out) = std::process::Command::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .output()
+            else {
+                return Self { saved_stty: None };
+            };
+            if !out.status.success() {
+                return Self { saved_stty: None };
+            }
+            let saved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if saved.is_empty() {
+                return Self { saved_stty: None };
+            }
+            let set_raw = std::process::Command::new("stty")
+                .args(["-icanon", "-echo", "min", "1", "time", "0"])
+                .stdin(Stdio::inherit())
+                .status();
+            if set_raw.is_ok_and(|s| s.success()) {
+                Self {
+                    saved_stty: Some(saved),
+                }
+            } else {
+                Self { saved_stty: None }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for TerminalRawGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref saved) = self.saved_stty {
+            let _ = std::process::Command::new("stty")
+                .arg(saved)
+                .stdin(Stdio::inherit())
+                .status();
+        }
+    }
+}
+
+fn spawn_share_keypress_listener() -> tokio::sync::mpsc::UnboundedReceiver<ShareControl> {
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ShareControl>();
+    let _ = std::thread::Builder::new()
+        .name("gitiverse-share-keys".to_owned())
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 1];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => match buf[0] {
+                        b'd' | b'D' => {
+                            let _ = ctrl_tx.send(ShareControl::Detach);
+                            break;
+                        }
+                        0x03 => {
+                            let _ = ctrl_tx.send(ShareControl::Cancel);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        });
+    ctrl_rx
+}
+
+fn print_share_invite_output(
+    res: InviteCreateResult,
+    bound_remote: Option<String>,
+    remote_url: Option<String>,
+    upstream_branch: Option<String>,
+    reused_repo: bool,
+    verbose: bool,
+    json: bool,
+) {
+    if json {
+        #[derive(Serialize)]
+        struct ShareInviteOut {
+            #[serde(flatten)]
+            invite: InviteCreateResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remote_name: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remote_url: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            upstream_branch: Option<String>,
+            reused_repo: bool,
+        }
+        #[derive(Serialize)]
+        struct ShareEnvelope {
+            kind: &'static str,
+            data: ShareInviteOut,
+        }
+        let out = ShareEnvelope {
+            kind: "invite_created",
+            data: ShareInviteOut {
+                invite: res,
+                remote_name: bound_remote,
+                remote_url,
+                upstream_branch,
+                reused_repo,
+            },
+        };
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            write_stdout_line(&s);
+        }
+        let _ = std::io::stdout().flush();
+        return;
+    }
+
+    let uses_label = if res.record.max_uses == 1 {
+        "1 use".to_owned()
+    } else {
+        format!("{} uses", res.record.max_uses)
+    };
+    let cap_label = short_capability_label(&res.record.capability);
+    let dur_label = format_duration_human(res.record.token_ttl_secs);
+    let del_suffix = match res.record.delegations_remaining {
+        Some(n) if n > 0 => format!(", {n} delegation(s)"),
+        _ => String::new(),
+    };
+    let action_verb = if reused_repo {
+        "Shared invite for"
+    } else {
+        "Shared"
+    };
+    write_stdout_line(&format!(
+        "{action_verb} {} ({cap_label}, {uses_label}, expires in {dur_label}{del_suffix})",
+        res.record.repo_id
+    ));
+    if let (Some(rem), Some(url)) = (&bound_remote, &remote_url) {
+        let note = if let Some(branch) = &upstream_branch {
+            format!("tracking {branch}")
+        } else if reused_repo {
+            "existing remote".to_owned()
+        } else {
+            "existing upstream kept".to_owned()
+        };
+        write_stdout_line(&format!("  remote: {rem} ({url}) [{note}]"));
+    }
+    write_stdout_line(&format!("  send:   {}", res.https_launcher_url));
+    write_stdout_line(&format!("  or CLI: gitiverse join '{}'", res.uri));
+    if verbose {
+        write_stdout_line(&format!("  invite_id:      {}", res.record.invite_id_hex));
+        write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
+        write_stdout_line(&format!("  uri:            {}", res.uri));
+    }
+    let _ = std::io::stdout().flush();
+}
+
+async fn prepare_share_repo(
+    data_dir: &Path,
+    args: &ShareArgs,
+    daemon_running: bool,
+    offline_helper: bool,
+) -> Result<(RepoId, Option<String>, Option<String>, Option<String>, bool), NodeError> {
     let mut bound_remote: Option<String> = None;
     let mut remote_url: Option<String> = None;
     let mut upstream_branch: Option<String> = None;
@@ -2075,7 +2509,9 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
 
             if let Some((rem_name, existing_id, existing_url)) = selected_existing {
                 configure_lfs_locksverify_false(&repo_root, &existing_id.to_hex()).await;
-                if let Err(err) = run_git_push(data_dir, &repo_root, &rem_name).await {
+                if let Err(err) =
+                    run_git_push(data_dir, &repo_root, &rem_name, offline_helper).await
+                {
                     let msg = err.to_string();
                     if msg.contains("non-fast-forward") || msg.contains("rejected") {
                         return Err(NodeError::Sync(format!(
@@ -2100,6 +2536,7 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
 
                 let name = args
                     .name
+                    .clone()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .or_else(|| {
@@ -2116,31 +2553,34 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
                 } else {
                     RepoVisibility::Private
                 };
-                let created = call_ipc(
-                    data_dir,
-                    IpcRequest::RepoCreate {
-                        name,
-                        description: String::new(),
-                        visibility,
-                        merge_policy: MergePolicy {
-                            quorum: 1,
-                            required_checks: Vec::new(),
-                            require_signed_refs: true,
-                        },
-                        maintainers: Vec::new(),
+                let create_req = IpcRequest::RepoCreate {
+                    name,
+                    description: String::new(),
+                    visibility,
+                    merge_policy: MergePolicy {
+                        quorum: 1,
+                        required_checks: Vec::new(),
+                        require_signed_refs: true,
                     },
-                    false,
-                )
-                .await?;
+                    maintainers: Vec::new(),
+                };
+                let created = if daemon_running {
+                    call_ipc(data_dir, create_req, false).await?
+                } else {
+                    let cfg = ensure_local_runtime_config(data_dir).await?;
+                    let sock = cfg.resolved_socket_path();
+                    let runtime = NodeRuntime::open(cfg).await?;
+                    execute_ipc_request(&runtime, create_req, None, &sock).await?
+                };
                 let IpcPayload::Repo(st) = created else {
                     return Err(NodeError::Ipc(
-                        "unexpected daemon response to RepoCreate".to_owned(),
+                        "unexpected response to RepoCreate".to_owned(),
                     ));
                 };
                 let url = format!("gitiverse://{}", st.repo_id.to_hex());
 
                 if args.no_remote {
-                    run_git_push(data_dir, &repo_root, &url).await?;
+                    run_git_push(data_dir, &repo_root, &url, offline_helper).await?;
                 } else {
                     let add_out = tokio::process::Command::new("git")
                         .arg("-C")
@@ -2156,7 +2596,9 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
                         )));
                     }
                     configure_lfs_locksverify_false(&repo_root, &st.repo_id.to_hex()).await;
-                    if let Err(err) = run_git_push(data_dir, &repo_root, &args.remote).await {
+                    if let Err(err) =
+                        run_git_push(data_dir, &repo_root, &args.remote, offline_helper).await
+                    {
                         let _ = tokio::process::Command::new("git")
                             .arg("-C")
                             .arg(&repo_root)
@@ -2187,96 +2629,425 @@ async fn handle_share(data_dir: &Path, args: ShareArgs, json: bool) -> Result<()
         }
     };
 
-    let payload = call_ipc(
-        data_dir,
-        IpcRequest::InviteCreate {
-            repo_id,
-            capability: args.cap.as_verb().to_owned(),
-            expires_secs,
-            max_uses: args.max_uses,
-            delegations_remaining: Some(args.delegations),
-            offline_mailbox: !args.no_offline,
-            https_launcher_base: args.https_base,
-        },
-        false,
-    )
-    .await?;
-    let IpcPayload::InviteCreated(res) = payload else {
-        return Err(NodeError::Ipc(
-            "unexpected daemon response to InviteCreate".to_owned(),
-        ));
-    };
+    Ok((
+        repo_id,
+        bound_remote,
+        remote_url,
+        upstream_branch,
+        reused_repo,
+    ))
+}
 
-    if json {
-        #[derive(Serialize)]
-        struct ShareInviteOut {
-            #[serde(flatten)]
-            invite: InviteCreateResult,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            remote_name: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            remote_url: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            upstream_branch: Option<String>,
-            reused_repo: bool,
+async fn wait_for_daemon_invite_delivery(
+    data_dir: &Path,
+    invite_id_hex: &str,
+    max_uses: u32,
+    expires_secs: u64,
+    json: bool,
+) -> Result<(), NodeError> {
+    if !json {
+        eprintln!(
+            "Waiting for {max_uses} recipient(s) to receive this repository from background daemon... [Ctrl+C] stop waiting"
+        );
+        let _ = std::io::stderr().flush();
+    }
+    let deadline = Instant::now() + Duration::from_secs(expires_secs);
+    let mut idle_since: Option<Instant> = None;
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        if Instant::now() >= deadline {
+            if !json {
+                eprintln!("Invite expired while waiting for receipt.");
+            }
+            return Ok(());
         }
-        #[derive(Serialize)]
-        struct ShareEnvelope {
-            kind: &'static str,
-            data: ShareInviteOut,
+        tokio::select! {
+            _ = wait_for_web_shutdown_signal() => {
+                return Ok(());
+            }
+            _ = ticker.tick() => {
+                let payload = call_ipc(
+                    data_dir,
+                    IpcRequest::InviteStatus {
+                        invite_id_hex: invite_id_hex.to_owned(),
+                    },
+                    false,
+                )
+                .await?;
+                let IpcPayload::InviteStatus {
+                    record,
+                    received_by,
+                    active_outbound_transfers,
+                } = payload else {
+                    continue;
+                };
+                if record.revoked {
+                    if !json {
+                        eprintln!("Invite {invite_id_hex} was revoked.");
+                    }
+                    return Ok(());
+                }
+                if record.uses >= max_uses && active_outbound_transfers == 0 {
+                    if received_by.len() >= max_uses as usize {
+                        if !json {
+                            eprintln!("Repository received by {}/{} recipient(s).", record.uses, max_uses);
+                        }
+                        return Ok(());
+                    }
+                    let started = idle_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_secs(5) {
+                        if !json {
+                            eprintln!("Repository delivered ({}/{} uses completed).", record.uses, max_uses);
+                        }
+                        return Ok(());
+                    }
+                } else {
+                    idle_since = None;
+                }
+            }
         }
-        let out = ShareEnvelope {
-            kind: "invite_created",
-            data: ShareInviteOut {
-                invite: res,
-                remote_name: bound_remote,
-                remote_url,
-                upstream_branch,
-                reused_repo,
+    }
+}
+
+async fn wait_for_live_share_completion(
+    ephemeral: &EphemeralHandle,
+    repo_id: RepoId,
+    invite_id_hex: &str,
+    initial_uses: u32,
+    max_uses: u32,
+    expires_secs: u64,
+    json: bool,
+) -> Result<bool, NodeError> {
+    let mut events_rx = ephemeral.runtime.subscribe_events();
+    let _raw_guard = TerminalRawGuard::enter();
+    let mut ctrl_rx = spawn_share_keypress_listener();
+
+    if !json {
+        if std::io::stdin().is_terminal() {
+            eprintln!(
+                "Waiting for {max_uses} recipient(s) to receive this repository... [d] move to background daemon  [Ctrl+C] cancel"
+            );
+        } else {
+            eprintln!(
+                "Waiting for {max_uses} recipient(s) to receive this repository... [Ctrl+C] cancel"
+            );
+        }
+        let _ = std::io::stderr().flush();
+    }
+
+    let mut redeemed_uses = initial_uses;
+    let mut pending_peers: HashMap<ActorId, Instant> = HashMap::new();
+    let mut pack_activity_at: HashMap<ActorId, Instant> = HashMap::new();
+    let mut acked_peers: HashSet<ActorId> = HashSet::new();
+    let mut ctrl_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(expires_secs);
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+
+    loop {
+        if redeemed_uses >= max_uses
+            && pending_peers.is_empty()
+            && acked_peers.len() >= max_uses as usize
+            && ephemeral.runtime.active_outbound_transfers() == 0
+        {
+            ephemeral
+                .runtime
+                .wait_for_outbound_transfers(Duration::from_secs(5))
+                .await;
+            if !json {
+                eprintln!(
+                    "Repository received by {redeemed_uses}/{max_uses} recipient(s); stopping share."
+                );
+            }
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            if !json {
+                eprintln!(
+                    "Invite expired after {}; stopping share.",
+                    format_duration_human(expires_secs)
+                );
+            }
+            return Ok(false);
+        }
+
+        tokio::select! {
+            ctrl = ctrl_rx.recv(), if !ctrl_closed => {
+                match ctrl {
+                    Some(ShareControl::Detach) => return Ok(true),
+                    Some(ShareControl::Cancel) => {
+                        if !json {
+                            eprintln!("Share cancelled.");
+                        }
+                        return Ok(false);
+                    }
+                    None => {
+                        ctrl_closed = true;
+                    }
+                }
+            }
+            _ = wait_for_web_shutdown_signal() => {
+                if !json {
+                    eprintln!("Share cancelled.");
+                }
+                return Ok(false);
+            }
+            ev = events_rx.recv() => {
+                if let Ok(event) = ev {
+                    match event {
+                        NodeEvent::InviteRedeemed {
+                            repo_id: ev_repo,
+                            invite_id_hex: ev_invite,
+                            peer,
+                            uses,
+                            ..
+                        } if ev_repo == repo_id && ev_invite == invite_id_hex => {
+                            redeemed_uses = redeemed_uses.max(uses);
+                            if !acked_peers.contains(&peer) {
+                                pending_peers.entry(peer).or_insert_with(Instant::now);
+                            }
+                            if !json {
+                                eprintln!("Peer {peer} connected ({redeemed_uses}/{max_uses}); syncing repository...");
+                            }
+                        }
+                        NodeEvent::PackSent { repo_id: ev_repo, peer }
+                            if ev_repo == repo_id =>
+                        {
+                            pack_activity_at.insert(peer, Instant::now());
+                        }
+                        NodeEvent::CobSynced { repo_id: ev_repo, peer: Some(peer), .. }
+                        | NodeEvent::ChecksListed { repo_id: ev_repo, peer: Some(peer), .. }
+                            if ev_repo == repo_id =>
+                        {
+                            pack_activity_at.insert(peer, Instant::now());
+                        }
+                        NodeEvent::SyncAck {
+                            repo_id: ev_repo,
+                            invite_id_hex: ev_invite,
+                            peer: Some(peer),
+                        } if ev_repo == repo_id
+                            && (ev_invite.as_deref() == Some(invite_id_hex)
+                                || (ev_invite.is_none() && pending_peers.contains_key(&peer))) =>
+                        {
+                            pending_peers.remove(&peer);
+                            acked_peers.insert(peer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if let Ok(Some(rec)) = ephemeral.runtime.invites.get(invite_id_hex).await {
+                    redeemed_uses = redeemed_uses.max(rec.uses);
+                    if rec.revoked {
+                        if !json {
+                            eprintln!("Invite {invite_id_hex} was revoked; stopping share.");
+                        }
+                        return Ok(false);
+                    }
+                    for redeemer in rec.redeemed_by {
+                        if !acked_peers.contains(&redeemer) {
+                            pending_peers.entry(redeemer).or_insert_with(Instant::now);
+                        }
+                    }
+                }
+                for peer in ephemeral.runtime.invite_received_by(invite_id_hex) {
+                    pending_peers.remove(&peer);
+                    acked_peers.insert(peer);
+                }
+                if ephemeral.runtime.active_outbound_transfers() == 0 {
+                    let completed_legacy: Vec<ActorId> = pending_peers
+                        .iter()
+                        .filter_map(|(peer, redeemed_at)| {
+                            let settled_pack = pack_activity_at
+                                .get(peer)
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+                            let fallback_idle = redeemed_at.elapsed() >= Duration::from_secs(15);
+                            (settled_pack || fallback_idle).then_some(*peer)
+                        })
+                        .collect();
+                    for peer in completed_legacy {
+                        pending_peers.remove(&peer);
+                        acked_peers.insert(peer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn spawn_daemon_with_addr_retry(data_dir: &Path) -> Result<DaemonStatus, NodeError> {
+    match spawn_background_daemon(data_dir).await {
+        Ok(st) => Ok(st),
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("address already in use") || msg.contains("exited early") {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                spawn_background_daemon(data_dir).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn handle_share(
+    data_dir: &Path,
+    args: ShareArgs,
+    json: bool,
+    offline: bool,
+) -> Result<(), NodeError> {
+    let expires_secs = match args.expires.as_deref() {
+        Some(raw) => parse_duration_secs(raw)?,
+        None => args.expires_secs,
+    };
+    if offline && args.detach {
+        return Err(NodeError::InvalidInput(
+            "cannot combine --detach with --offline / GITIVERSE_OFFLINE".to_owned(),
+        ));
+    }
+
+    let mut daemon_running = query_daemon_status(data_dir).await.is_some();
+    if !daemon_running && args.detach {
+        ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
+        daemon_running = true;
+    }
+
+    if daemon_running {
+        let (repo_id, bound_remote, remote_url, upstream_branch, reused_repo) =
+            prepare_share_repo(data_dir, &args, true, false).await?;
+        let payload = call_ipc(
+            data_dir,
+            IpcRequest::InviteCreate {
+                repo_id,
+                capability: args.cap.as_verb().to_owned(),
+                expires_secs,
+                max_uses: args.max_uses,
+                delegations_remaining: Some(args.delegations),
+                offline_mailbox: !args.no_offline,
+                https_launcher_base: args.https_base,
             },
+            false,
+        )
+        .await?;
+        let IpcPayload::InviteCreated(res) = payload else {
+            return Err(NodeError::Ipc(
+                "unexpected daemon response to InviteCreate".to_owned(),
+            ));
         };
-        if let Ok(s) = serde_json::to_string_pretty(&out) {
-            write_stdout_line(&s);
+        let invite_id_hex = res.record.invite_id_hex.clone();
+        print_share_invite_output(
+            res,
+            bound_remote,
+            remote_url,
+            upstream_branch,
+            reused_repo,
+            args.verbose,
+            json,
+        );
+        if args.wait {
+            wait_for_daemon_invite_delivery(
+                data_dir,
+                &invite_id_hex,
+                args.max_uses,
+                expires_secs,
+                json,
+            )
+            .await?;
         }
         return Ok(());
     }
 
-    let uses_label = if res.record.max_uses == 1 {
-        "1 use".to_owned()
-    } else {
-        format!("{} uses", res.record.max_uses)
-    };
-    let cap_label = short_capability_label(&res.record.capability);
-    let dur_label = format_duration_human(res.record.token_ttl_secs);
-    let del_suffix = match res.record.delegations_remaining {
-        Some(n) if n > 0 => format!(", {n} delegation(s)"),
-        _ => String::new(),
-    };
-    let action_verb = if reused_repo {
-        "Shared invite for"
-    } else {
-        "Shared"
-    };
-    write_stdout_line(&format!(
-        "{action_verb} {} ({cap_label}, {uses_label}, expires in {dur_label}{del_suffix})",
-        res.record.repo_id
-    ));
-    if let (Some(rem), Some(url)) = (&bound_remote, &remote_url) {
-        let note = if let Some(branch) = &upstream_branch {
-            format!("tracking {branch}")
-        } else if reused_repo {
-            "existing remote".to_owned()
-        } else {
-            "existing upstream kept".to_owned()
-        };
-        write_stdout_line(&format!("  remote: {rem} ({url}) [{note}]"));
+    let (repo_id, bound_remote, remote_url, upstream_branch, reused_repo) =
+        prepare_share_repo(data_dir, &args, false, true).await?;
+    let cfg = ensure_local_runtime_config(data_dir).await?;
+
+    if offline {
+        let runtime = NodeRuntime::open(cfg).await?;
+        let res = runtime
+            .create_invite(
+                repo_id,
+                args.cap.as_verb(),
+                expires_secs,
+                args.max_uses,
+                Some(args.delegations),
+                false,
+                args.https_base.as_deref(),
+            )
+            .await?;
+        print_share_invite_output(
+            res,
+            bound_remote,
+            remote_url,
+            upstream_branch,
+            reused_repo,
+            args.verbose,
+            json,
+        );
+        if !json {
+            eprintln!("Offline mode: invite created locally without starting a live share host.");
+        }
+        return Ok(());
     }
-    write_stdout_line(&format!("  send:   {}", res.https_launcher_url));
-    write_stdout_line(&format!("  or CLI: gitiverse join '{}'", res.uri));
-    if args.verbose {
-        write_stdout_line(&format!("  invite_id:      {}", res.record.invite_id_hex));
-        write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
-        write_stdout_line(&format!("  uri:            {}", res.uri));
+
+    let ephemeral = NodeDaemon::start_ephemeral(cfg, EphemeralOptions::share_host()).await?;
+    let res = match ephemeral
+        .runtime
+        .create_invite(
+            repo_id,
+            args.cap.as_verb(),
+            expires_secs,
+            args.max_uses,
+            Some(args.delegations),
+            !args.no_offline,
+            args.https_base.as_deref(),
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            ephemeral.shutdown().await;
+            return Err(err);
+        }
+    };
+    let invite_id_hex = res.record.invite_id_hex.clone();
+    let initial_uses = res.record.uses;
+    print_share_invite_output(
+        res,
+        bound_remote,
+        remote_url,
+        upstream_branch,
+        reused_repo,
+        args.verbose,
+        json,
+    );
+
+    let hand_over = wait_for_live_share_completion(
+        &ephemeral,
+        repo_id,
+        &invite_id_hex,
+        initial_uses,
+        args.max_uses,
+        expires_secs,
+        json,
+    )
+    .await?;
+
+    ephemeral
+        .runtime
+        .wait_for_outbound_transfers(Duration::from_secs(5))
+        .await;
+    ephemeral.shutdown().await;
+
+    if hand_over {
+        if !json {
+            eprintln!("Handing share session over to background daemon...");
+        }
+        let _ = spawn_daemon_with_addr_retry(data_dir).await?;
+        if !json {
+            eprintln!(
+                "Moved share session to background daemon (stop with `gitiverse daemon stop`)"
+            );
+        }
     }
     Ok(())
 }
@@ -2286,11 +3057,25 @@ async fn redeem_and_maybe_clone(
     link: String,
     dest: Option<PathBuf>,
     no_clone: bool,
-    no_autostart: bool,
+    _no_autostart: bool,
     json: bool,
+    offline: bool,
 ) -> Result<(), NodeError> {
-    ensure_daemon_for_command(data_dir, no_autostart, json).await?;
-    let payload = call_ipc(data_dir, IpcRequest::InviteRedeem { link }, false).await?;
+    let daemon_running = query_daemon_status(data_dir).await.is_some();
+    let payload = if daemon_running {
+        call_ipc(data_dir, IpcRequest::InviteRedeem { link }, false).await?
+    } else {
+        call_ipc_or_ephemeral(
+            data_dir,
+            IpcRequest::InviteRedeem { link },
+            EphemeralMode::Networked {
+                repo_id: None,
+                peer: None,
+            },
+            offline,
+        )
+        .await?
+    };
     let IpcPayload::InviteRedeemed(res) = payload else {
         return Err(NodeError::Ipc(
             "unexpected daemon response to InviteRedeem".to_owned(),
@@ -2304,7 +3089,7 @@ async fn redeem_and_maybe_clone(
             PathBuf::from(sanitise_clone_dir_name(&res.repo.name, &res.repo.repo_id))
         });
         let remote_url = format!("gitiverse://{}", res.repo.repo_id.to_hex());
-        run_git_clone(data_dir, &remote_url, &dir).await?;
+        run_git_clone(data_dir, &remote_url, &dir, !daemon_running).await?;
         configure_lfs_locksverify_false(&dir, &res.repo.repo_id.to_hex()).await;
         Some(dir)
     };
@@ -2356,57 +3141,72 @@ async fn handle_clone(
     peer: Option<String>,
     no_autostart: bool,
     json: bool,
+    offline: bool,
 ) -> Result<(), NodeError> {
     if let Some((repo_id, url_peer)) = parse_repo_url_or_id(&target) {
-        ensure_daemon_for_command(data_dir, no_autostart, json).await?;
+        let daemon_running = query_daemon_status(data_dir).await.is_some();
         let effective_peer = peer.or(url_peer);
         let mut target_actor: Option<ActorId> = None;
-        if let Some(ref peer_spec) = effective_peer {
-            if let Ok(actor) = peer_spec.parse::<ActorId>() {
-                target_actor = Some(actor);
-                let _ = call_ipc(
-                    data_dir,
-                    IpcRequest::RepoSync {
-                        repo_id,
-                        peer: Some(actor),
-                        publish_mailbox: false,
-                    },
-                    false,
-                )
-                .await?;
-            } else if let Some((actor_hex, addr)) = peer_spec.split_once('@')
-                && let Ok(actor) = actor_hex.parse::<ActorId>()
-            {
-                target_actor = Some(actor);
-                let _ = call_ipc(
-                    data_dir,
-                    IpcRequest::PeerConnect {
-                        address: addr.to_owned(),
-                        expected_peer: Some(actor),
-                    },
-                    false,
-                )
-                .await?;
-                let _ = call_ipc(
-                    data_dir,
-                    IpcRequest::RepoSync {
-                        repo_id,
-                        peer: Some(actor),
-                        publish_mailbox: false,
-                    },
-                    false,
-                )
-                .await?;
+
+        if daemon_running {
+            if let Some(ref peer_spec) = effective_peer {
+                if let Ok(actor) = peer_spec.parse::<ActorId>() {
+                    target_actor = Some(actor);
+                    let _ = call_ipc(
+                        data_dir,
+                        IpcRequest::RepoSync {
+                            repo_id,
+                            peer: Some(actor),
+                            publish_mailbox: false,
+                        },
+                        false,
+                    )
+                    .await?;
+                } else if let Some((actor_hex, addr)) = peer_spec.split_once('@')
+                    && let Ok(actor) = actor_hex.parse::<ActorId>()
+                {
+                    target_actor = Some(actor);
+                    let _ = call_ipc(
+                        data_dir,
+                        IpcRequest::PeerConnect {
+                            address: addr.to_owned(),
+                            expected_peer: Some(actor),
+                        },
+                        false,
+                    )
+                    .await?;
+                    let _ = call_ipc(
+                        data_dir,
+                        IpcRequest::RepoSync {
+                            repo_id,
+                            peer: Some(actor),
+                            publish_mailbox: false,
+                        },
+                        false,
+                    )
+                    .await?;
+                } else {
+                    let _ = call_ipc(
+                        data_dir,
+                        IpcRequest::PeerConnect {
+                            address: peer_spec.clone(),
+                            expected_peer: None,
+                        },
+                        false,
+                    )
+                    .await?;
+                    let _ = call_ipc(
+                        data_dir,
+                        IpcRequest::RepoSync {
+                            repo_id,
+                            peer: None,
+                            publish_mailbox: false,
+                        },
+                        false,
+                    )
+                    .await?;
+                }
             } else {
-                let _ = call_ipc(
-                    data_dir,
-                    IpcRequest::PeerConnect {
-                        address: peer_spec.clone(),
-                        expected_peer: None,
-                    },
-                    false,
-                )
-                .await?;
                 let _ = call_ipc(
                     data_dir,
                     IpcRequest::RepoSync {
@@ -2414,21 +3214,116 @@ async fn handle_clone(
                         peer: None,
                         publish_mailbox: false,
                     },
-                    false,
+                    true,
                 )
-                .await?;
+                .await;
+            }
+        } else if offline {
+            if let Some(ref peer_spec) = effective_peer {
+                if let Ok(actor) = peer_spec.parse::<ActorId>() {
+                    target_actor = Some(actor);
+                } else if let Some((actor_hex, _)) = peer_spec.split_once('@')
+                    && let Ok(actor) = actor_hex.parse::<ActorId>()
+                {
+                    target_actor = Some(actor);
+                }
             }
         } else {
-            let _ = call_ipc(
-                data_dir,
-                IpcRequest::RepoSync {
-                    repo_id,
-                    peer: None,
-                    publish_mailbox: false,
-                },
-                true,
-            )
+            let cfg = ensure_local_runtime_config(data_dir).await?;
+            let sock = cfg.resolved_socket_path();
+            let handle =
+                NodeDaemon::start_ephemeral(cfg, EphemeralOptions::outbound_only()).await?;
+            let sync_res: Result<(), NodeError> = async {
+                if let Some(ref peer_spec) = effective_peer {
+                    if let Ok(actor) = peer_spec.parse::<ActorId>() {
+                        target_actor = Some(actor);
+                        let _ = handle.runtime.ensure_route_for_peer(&actor).await;
+                        let _ = execute_ipc_request(
+                            &handle.runtime,
+                            IpcRequest::RepoSync {
+                                repo_id,
+                                peer: Some(actor),
+                                publish_mailbox: false,
+                            },
+                            None,
+                            &sock,
+                        )
+                        .await?;
+                    } else if let Some((actor_hex, addr)) = peer_spec.split_once('@')
+                        && let Ok(actor) = actor_hex.parse::<ActorId>()
+                    {
+                        target_actor = Some(actor);
+                        let _ = execute_ipc_request(
+                            &handle.runtime,
+                            IpcRequest::PeerConnect {
+                                address: addr.to_owned(),
+                                expected_peer: Some(actor),
+                            },
+                            None,
+                            &sock,
+                        )
+                        .await?;
+                        let _ = execute_ipc_request(
+                            &handle.runtime,
+                            IpcRequest::RepoSync {
+                                repo_id,
+                                peer: Some(actor),
+                                publish_mailbox: false,
+                            },
+                            None,
+                            &sock,
+                        )
+                        .await?;
+                    } else {
+                        let conn_payload = execute_ipc_request(
+                            &handle.runtime,
+                            IpcRequest::PeerConnect {
+                                address: peer_spec.clone(),
+                                expected_peer: None,
+                            },
+                            None,
+                            &sock,
+                        )
+                        .await?;
+                        let connected_actor = match conn_payload {
+                            IpcPayload::PeerConnected { actor_id } => Some(actor_id),
+                            _ => None,
+                        };
+                        let _ = execute_ipc_request(
+                            &handle.runtime,
+                            IpcRequest::RepoSync {
+                                repo_id,
+                                peer: connected_actor,
+                                publish_mailbox: false,
+                            },
+                            None,
+                            &sock,
+                        )
+                        .await?;
+                    }
+                } else {
+                    handle.runtime.dial_known_peers_for_repo(&repo_id).await;
+                    let _ = execute_ipc_request(
+                        &handle.runtime,
+                        IpcRequest::RepoSync {
+                            repo_id,
+                            peer: None,
+                            publish_mailbox: false,
+                        },
+                        None,
+                        &sock,
+                    )
+                    .await;
+                }
+                Ok(())
+            }
             .await;
+            handle
+                .runtime
+                .wait_for_outbound_transfers(Duration::from_secs(5))
+                .await;
+            handle.shutdown().await;
+            sync_res?;
         }
 
         let dest_dir = dest.unwrap_or_else(|| PathBuf::from(repo_id.to_hex()));
@@ -2436,7 +3331,7 @@ async fn handle_clone(
             Some(actor) => format!("gitiverse://{}/{}", actor.to_hex(), repo_id.to_hex()),
             None => format!("gitiverse://{}", repo_id.to_hex()),
         };
-        run_git_clone(data_dir, &remote_url, &dest_dir).await?;
+        run_git_clone(data_dir, &remote_url, &dest_dir, !daemon_running).await?;
         #[derive(Serialize)]
         struct CloneOut {
             repo_id: RepoId,
@@ -2453,7 +3348,8 @@ async fn handle_clone(
     }
 
     if InvitePayload::parse_any_link(&target).is_ok() {
-        return redeem_and_maybe_clone(data_dir, target, dest, false, no_autostart, json).await;
+        return redeem_and_maybe_clone(data_dir, target, dest, false, no_autostart, json, offline)
+            .await;
     }
 
     Err(NodeError::InvalidInput(format!(
@@ -2461,25 +3357,28 @@ async fn handle_clone(
     )))
 }
 
-async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), NodeError> {
-    if InvitePayload::parse_any_link(&args.url).is_ok() || parse_repo_url_or_id(&args.url).is_some()
-    {
-        ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
-    }
-    let status = call_ipc(data_dir, IpcRequest::Status, false).await.ok();
-    let web_addr = match status {
-        Some(IpcPayload::Status(st)) => st.web_listen_addr,
-        _ => None,
-    };
+async fn handle_open(
+    data_dir: &Path,
+    args: OpenArgs,
+    json: bool,
+    offline: bool,
+) -> Result<(), NodeError> {
+    let web_addr = query_daemon_status(data_dir)
+        .await
+        .and_then(|st| st.web_listen_addr);
 
     if let Ok(payload) = InvitePayload::parse_any_link(&args.url) {
         if args.accept {
-            let redeemed = call_ipc(
+            let redeemed = call_ipc_or_ephemeral(
                 data_dir,
                 IpcRequest::InviteRedeem {
                     link: args.url.clone(),
                 },
-                false,
+                EphemeralMode::Networked {
+                    repo_id: None,
+                    peer: None,
+                },
+                offline,
             )
             .await?;
             if !args.no_browser
@@ -2497,10 +3396,10 @@ async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), 
             return Ok(());
         }
 
-        let target_url = web_addr
-            .as_deref()
-            .map(|addr| resolve_open_web_url(&args.url, addr))
-            .transpose()?;
+        let target_url = match web_addr.as_deref() {
+            Some(addr) => Some(resolve_open_web_url(&args.url, addr)?),
+            None => Some(payload.to_https_launcher_url(DEFAULT_HTTPS_LAUNCHER_BASE)),
+        };
         if !args.no_browser
             && let Some(ref url) = target_url
         {
@@ -2543,8 +3442,10 @@ async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), 
             if let Some(ref url) = out.web_ui_url {
                 if args.no_browser {
                     println!("  web_ui:     {url}");
-                } else {
+                } else if web_addr.is_some() {
                     println!("Opened local Web UI confirmation prompt at {url}");
+                } else {
+                    println!("Opened zero-trust viewer at {url}");
                 }
             } else {
                 println!("Start `gitiverse daemon` (Web UI) or run:");
@@ -2554,16 +3455,21 @@ async fn handle_open(data_dir: &Path, args: OpenArgs, json: bool) -> Result<(), 
         return Ok(());
     }
 
-    if let Some((repo_id, _)) = parse_repo_url_or_id(&args.url) {
+    if let Some((repo_id, url_peer)) = parse_repo_url_or_id(&args.url) {
         if args.accept {
-            let _ = call_ipc(
+            let parsed_peer = url_peer.as_deref().and_then(|s| s.parse::<ActorId>().ok());
+            let _ = call_ipc_or_ephemeral(
                 data_dir,
                 IpcRequest::RepoSync {
                     repo_id,
-                    peer: None,
+                    peer: parsed_peer,
                     publish_mailbox: false,
                 },
-                false,
+                EphemeralMode::Networked {
+                    repo_id: Some(repo_id),
+                    peer: parsed_peer,
+                },
+                offline,
             )
             .await?;
         }
@@ -2777,6 +3683,22 @@ fn print_payload(json: bool, payload: &IpcPayload) {
                     ));
                 }
             }
+        }
+        IpcPayload::InviteStatus {
+            record,
+            received_by,
+            active_outbound_transfers,
+        } => {
+            write_stdout_line(&format!(
+                "{}  repo={}  uses={}/{}  received={}  active_transfers={}  revoked={}",
+                record.invite_id_hex,
+                record.repo_id,
+                record.uses,
+                record.max_uses,
+                received_by.len(),
+                active_outbound_transfers,
+                record.revoked
+            ));
         }
         IpcPayload::InviteRevoked(rec) => {
             write_stdout_line(&format!(
@@ -3179,5 +4101,30 @@ mod tests {
                 action: RepoSubcommand::Maintainer(_)
             })
         ));
+
+        let share_detach = Cli::try_parse_from(["gitiverse", "share", "--detach"]).unwrap();
+        assert!(!share_detach.offline);
+        assert!(matches!(
+            share_detach.command,
+            Command::Share(ShareArgs {
+                detach: true,
+                wait: false,
+                ..
+            })
+        ));
+
+        let share_wait = Cli::try_parse_from(["gitiverse", "share", "-w"]).unwrap();
+        assert!(matches!(
+            share_wait.command,
+            Command::Share(ShareArgs {
+                detach: false,
+                wait: true,
+                ..
+            })
+        ));
+
+        let offline_share = Cli::try_parse_from(["gitiverse", "--offline", "share"]).unwrap();
+        assert!(offline_share.offline);
+        assert!(Cli::try_parse_from(["gitiverse", "share", "--detach", "--wait"]).is_err());
     }
 }

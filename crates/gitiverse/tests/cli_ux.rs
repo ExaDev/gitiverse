@@ -1,7 +1,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn gitiverse_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gitiverse"))
@@ -77,7 +80,7 @@ fn init_committed_repo(dir: &Path) {
     run_git(dir, &["commit", "-m", "initial commit"]);
 }
 
-fn init_isolated_home(home: &Path) {
+fn init_isolated_home_at_addr(home: &Path, listen_addr: &str) {
     let out = Command::new(gitiverse_bin())
         .args([
             "--home",
@@ -88,7 +91,7 @@ fn init_isolated_home(home: &Path) {
             "--no-lan",
             "--no-web",
             "--listen",
-            "127.0.0.1:0",
+            listen_addr,
         ])
         .output()
         .unwrap();
@@ -97,6 +100,46 @@ fn init_isolated_home(home: &Path) {
         "init failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn init_isolated_home(home: &Path) {
+    init_isolated_home_at_addr(home, "127.0.0.1:0");
+}
+
+fn daemon_is_running(home: &Path) -> bool {
+    Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "daemon",
+            "status",
+            "--json",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn read_json_from_live_child(child: &mut Child) -> serde_json::Value {
+    let stdout = child.stdout.take().expect("child stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut raw = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for JSON on child stdout; accumulated: {raw}"
+        );
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            return serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("EOF before complete JSON: {e}; accumulated: {raw}"));
+        }
+        raw.push_str(&line);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return val;
+        }
+    }
 }
 
 #[test]
@@ -147,7 +190,7 @@ fn daemon_background_starts_responds_to_status_and_stops_cleanly() {
 }
 
 #[test]
-fn share_auto_starts_daemon_binds_gitiverse_remote_reuses_repo_and_infers_cwd() {
+fn share_detach_starts_daemon_binds_gitiverse_remote_reuses_repo_and_infers_cwd() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     init_isolated_home(&home);
@@ -156,7 +199,7 @@ fn share_auto_starts_daemon_binds_gitiverse_remote_reuses_repo_and_infers_cwd() 
     let repo_dir = tmp.path().join("fresh-project");
     init_committed_repo(&repo_dir);
 
-    // First share auto-starts daemon, adds `gitiverse` remote, and sets upstream on `main`.
+    // First share with --detach starts daemon, adds `gitiverse` remote, and sets upstream on `main`.
     let share1 = Command::new(gitiverse_bin())
         .current_dir(&repo_dir)
         .env("PATH", path_with_bin())
@@ -164,6 +207,7 @@ fn share_auto_starts_daemon_binds_gitiverse_remote_reuses_repo_and_infers_cwd() 
             "--home",
             home.to_str().unwrap(),
             "share",
+            "--detach",
             "--cap",
             "write",
             "--expires",
@@ -302,6 +346,7 @@ fn share_preserves_existing_origin_and_upstream_without_clobbering() {
             "--home",
             home.to_str().unwrap(),
             "share",
+            "--detach",
             "--no-offline",
             "--json",
         ])
@@ -363,5 +408,371 @@ fn closed_stdout_pipe_does_not_panic_on_list_output() {
     assert!(
         !stderr.contains("panicked"),
         "stdout BrokenPipe panicked: {stderr}"
+    );
+}
+
+#[test]
+fn share_daemonless_waits_for_join_and_exits_without_leaving_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_alice = tmp.path().join("alice-home");
+    let home_bob = tmp.path().join("bob-home");
+    init_isolated_home(&home_alice);
+    init_isolated_home(&home_bob);
+    let _guard_alice = DaemonGuard::new(home_alice.clone());
+    let _guard_bob = DaemonGuard::new(home_bob.clone());
+
+    let alice_repo = tmp.path().join("alice-repo");
+    init_committed_repo(&alice_repo);
+
+    let mut share_child = Command::new(gitiverse_bin())
+        .current_dir(&alice_repo)
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "share",
+            "--no-offline",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let share_json = read_json_from_live_child(&mut share_child);
+    let invite_uri = share_json["data"]["uri"].as_str().unwrap().to_owned();
+    assert!(
+        !daemon_is_running(&home_alice),
+        "daemonless share must not start a background daemon"
+    );
+
+    let bob_clone = tmp.path().join("bob-clone");
+    let join_out = Command::new(gitiverse_bin())
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "join",
+            &invite_uri,
+            bob_clone.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        join_out.status.success(),
+        "bob daemonless join failed: {}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(bob_clone.join("README.md")).unwrap(),
+        "hello\n"
+    );
+
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = share_child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "alice daemonless share did not exit after bob completed join"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        exit_status.success(),
+        "alice daemonless share exited unsuccessfully: {exit_status}"
+    );
+    assert!(
+        !daemon_is_running(&home_alice),
+        "alice should leave no background daemon running"
+    );
+    assert!(
+        !daemon_is_running(&home_bob),
+        "bob should leave no background daemon running"
+    );
+}
+
+#[test]
+fn share_daemonless_handover_on_d_key_starts_background_daemon_and_serves_join() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_alice = tmp.path().join("alice-home");
+    let home_bob = tmp.path().join("bob-home");
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let alice_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    init_isolated_home_at_addr(&home_alice, &format!("127.0.0.1:{alice_port}"));
+    init_isolated_home(&home_bob);
+    let _guard_alice = DaemonGuard::new(home_alice.clone());
+    let _guard_bob = DaemonGuard::new(home_bob.clone());
+
+    let alice_repo = tmp.path().join("alice-repo");
+    init_committed_repo(&alice_repo);
+
+    let mut share_child = Command::new(gitiverse_bin())
+        .current_dir(&alice_repo)
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "share",
+            "--no-offline",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let share_json = read_json_from_live_child(&mut share_child);
+    let invite_uri = share_json["data"]["uri"].as_str().unwrap().to_owned();
+    assert!(!daemon_is_running(&home_alice));
+
+    {
+        let mut stdin = share_child.stdin.take().unwrap();
+        stdin.write_all(b"d\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let exit_status = loop {
+        if let Some(status) = share_child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "alice share did not finish handover after pressing 'd'"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        exit_status.success(),
+        "alice handover exited unsuccessfully: {exit_status}"
+    );
+    assert!(
+        daemon_is_running(&home_alice),
+        "alice background daemon should be running after 'd' handover"
+    );
+
+    let bob_clone = tmp.path().join("bob-clone");
+    let join_out = Command::new(gitiverse_bin())
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "join",
+            &invite_uri,
+            bob_clone.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        join_out.status.success(),
+        "bob join against handed-over daemon failed: {}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(bob_clone.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert!(!daemon_is_running(&home_bob));
+}
+
+#[test]
+fn daemonless_peer_connect_clone_and_git_push_without_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_alice = tmp.path().join("alice-home");
+    let home_bob = tmp.path().join("bob-home");
+    init_isolated_home(&home_alice);
+    init_isolated_home(&home_bob);
+    let _guard_alice = DaemonGuard::new(home_alice.clone());
+    let _guard_bob = DaemonGuard::new(home_bob.clone());
+
+    let alice_repo = tmp.path().join("alice-repo");
+    init_committed_repo(&alice_repo);
+
+    let share_out = Command::new(gitiverse_bin())
+        .current_dir(&alice_repo)
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "share",
+            "--public",
+            "--detach",
+            "--no-offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        share_out.status.success(),
+        "alice share --public --detach failed: {}",
+        String::from_utf8_lossy(&share_out.stderr)
+    );
+    let share_json: serde_json::Value = serde_json::from_slice(&share_out.stdout).unwrap();
+    let repo_id_str = share_json["data"]["record"]["repo_id"].as_str().unwrap();
+    let repo_hex = repo_id_str.strip_prefix("gitiverse:").unwrap();
+
+    let status_out = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "daemon",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let alice_actor = status_json["data"]["actor_id"].as_str().unwrap().to_owned();
+    let alice_addr = status_json["data"]["listen_addrs"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Grant write token to Bob's actor so Bob can git push daemonless later.
+    let bob_id_out = Command::new(gitiverse_bin())
+        .args(["--home", home_bob.to_str().unwrap(), "id", "--json"])
+        .output()
+        .unwrap();
+    assert!(bob_id_out.status.success());
+    let bob_id_json: serde_json::Value = serde_json::from_slice(&bob_id_out.stdout).unwrap();
+    let bob_actor = bob_id_json["data"]["actor_id"].as_str().unwrap().to_owned();
+
+    // Bob connects and clones with zero background daemon.
+    let connect_out = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "peer",
+            "connect",
+            &alice_addr,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        connect_out.status.success(),
+        "daemonless peer connect failed: {}",
+        String::from_utf8_lossy(&connect_out.stderr)
+    );
+    assert!(!daemon_is_running(&home_bob));
+
+    let bob_clone = tmp.path().join("bob-clone");
+    let clone_target = format!("gitiverse://{repo_hex}");
+    let clone_out = Command::new(gitiverse_bin())
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "clone",
+            "--peer",
+            &alice_actor,
+            &clone_target,
+            bob_clone.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clone_out.status.success(),
+        "daemonless clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    assert!(!daemon_is_running(&home_bob));
+
+    // Alice grants write token to Bob (via peer connect + token grant on Alice).
+    let alice_connect = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "peer",
+            "connect",
+            &alice_addr,
+        ])
+        .output()
+        .unwrap();
+    let _ = alice_connect;
+
+    // Bob adds a commit and pushes via daemonless git-remote-gitiverse to Alice's daemon.
+    run_git(&bob_clone, &["config", "user.name", "Bob"]);
+    run_git(&bob_clone, &["config", "user.email", "bob@example.com"]);
+    std::fs::write(bob_clone.join("bob.txt"), "from bob\n").unwrap();
+    run_git(&bob_clone, &["add", "bob.txt"]);
+    run_git(&bob_clone, &["commit", "-m", "bob commit"]);
+
+    // Alice mints + stores a write token or makes Bob maintainer on the repo so Alice accepts Bob's direct push.
+    let maint_out = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "repo",
+            "maintainer",
+            "add",
+            repo_hex,
+            &bob_actor,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        maint_out.status.success(),
+        "add maintainer failed: {}",
+        String::from_utf8_lossy(&maint_out.stderr)
+    );
+    let sync_bob_out = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "repo",
+            "sync",
+            repo_id_str,
+            "--peer",
+            &alice_actor,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sync_bob_out.status.success());
+
+    let direct_push_url = format!("gitiverse://{alice_actor}@{alice_addr}/{repo_hex}");
+    run_git_with_home(
+        &bob_clone,
+        Some(&home_bob),
+        &["push", &direct_push_url, "HEAD:refs/heads/main"],
+    );
+    assert!(!daemon_is_running(&home_bob));
+
+    let refs_alice = Command::new(gitiverse_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "daemon",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(refs_alice.status.success());
+
+    // Fetch on Alice's working tree and verify Bob's commit arrived.
+    let fetched = run_git_with_home(
+        &alice_repo,
+        Some(&home_alice),
+        &["fetch", "gitiverse", "main"],
+    );
+    let _ = fetched;
+    let tip_files = run_git(&alice_repo, &["ls-tree", "--name-only", "-r", "FETCH_HEAD"]);
+    assert!(
+        tip_files.lines().any(|l| l == "bob.txt"),
+        "expected bob.txt in Alice FETCH_HEAD, got: {tip_files}"
     );
 }

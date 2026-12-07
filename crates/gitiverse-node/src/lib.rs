@@ -18,7 +18,7 @@ pub use config::{
     MailboxLimitsConfig, NodeConfig, TailscaleConfig, is_loopback_hub, normalize_hub_url,
     resolve_data_dir,
 };
-pub use daemon::{DaemonHandle, NodeDaemon};
+pub use daemon::{DaemonHandle, EphemeralHandle, EphemeralOptions, NodeDaemon};
 pub use error::NodeError;
 pub use identity::{
     InviteRecord, InviteStore, PeerDirectoryStore, PeerRecord, PersistentIdentity,
@@ -31,7 +31,7 @@ pub use ipc::{
 pub use repo_store::{CachedRepoInfo, EffectiveRepoState, RepoStore};
 pub use sync::{
     InviteCreateResult, InviteRedeemResult, MailboxEntry, ManagedHubSession, ManagedPeerSession,
-    NodeRuntime, PeerRoute, WrappedRecipientKey, extract_dialable_advert_addresses,
+    NodeEvent, NodeRuntime, PeerRoute, WrappedRecipientKey, extract_dialable_advert_addresses,
     filter_hub_advert_addresses, filter_unspecified_addresses, parse_peer_address,
 };
 pub use tailscale::{

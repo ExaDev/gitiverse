@@ -62,6 +62,7 @@ test.describe("Gitiverse browser viewer E2E", () => {
       expect(webSocketsOpened.length).toBeGreaterThanOrEqual(1);
       expect(env.stats.redeemCount).toBe(1);
       expect(env.stats.bulkFetchCount).toBe(1);
+      expect(env.stats.syncAckCount).toBe(1);
 
       // Explore Code tree, nested file, binary guard, and commit history.
       await page.getByRole("button", { name: /dir\s+src/ }).click();
@@ -103,6 +104,7 @@ test.describe("Gitiverse browser viewer E2E", () => {
       await resumeBtn.click();
       await expect(page.getByText("Live peer")).toBeVisible({ timeout: 15_000 });
       expect(env.stats.redeemCount).toBe(1);
+      expect(env.stats.syncAckCount).toBe(2);
 
       const collectedCsp = await page.evaluate(
         () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],

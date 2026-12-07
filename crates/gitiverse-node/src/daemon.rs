@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_core::Stream;
 use gitiverse_core::ActorId;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use wire_mesh_core::adapters::{LanDiscovery, TlsTransport, WsTransport};
 use wire_mesh_core::domain::handshake::SUPPORTED_PROTOCOL_VERSION;
 use wire_mesh_core::domain::hub_mailbox::HubMailbox;
@@ -70,6 +70,79 @@ impl DaemonHandle {
         }
         drop(self._listen_guards);
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Options controlling an in-process ephemeral [`NodeDaemon::start_ephemeral`] session.
+#[derive(Debug, Clone)]
+pub struct EphemeralOptions {
+    pub bind_listener: bool,
+    pub connect_hubs: bool,
+    pub keep_hubs_alive: bool,
+    pub enable_lan_discovery: bool,
+    pub enable_tailscale_discovery: bool,
+    pub hub_connect_timeout: Duration,
+}
+
+impl EphemeralOptions {
+    /// Outbound-only ephemeral mode for one-shot commands (`join`, `clone`, `repo sync`, `peer connect`, `git-remote-gitiverse`).
+    #[must_use]
+    pub fn outbound_only() -> Self {
+        Self {
+            bind_listener: false,
+            connect_hubs: true,
+            keep_hubs_alive: false,
+            enable_lan_discovery: false,
+            enable_tailscale_discovery: false,
+            hub_connect_timeout: HUB_INITIAL_CONNECT_TIMEOUT,
+        }
+    }
+
+    /// Host ephemeral mode for foreground `gitiverse share` until invited peer(s) finish syncing.
+    #[must_use]
+    pub fn share_host() -> Self {
+        Self {
+            bind_listener: true,
+            connect_hubs: true,
+            keep_hubs_alive: true,
+            enable_lan_discovery: true,
+            enable_tailscale_discovery: true,
+            hub_connect_timeout: HUB_INITIAL_CONNECT_TIMEOUT,
+        }
+    }
+}
+
+/// Live handle to an in-process ephemeral `gitiverse` node session without a Unix IPC socket or Web UI server.
+pub struct EphemeralHandle {
+    pub actor_id: gitiverse_core::ActorId,
+    pub listen_addr: Option<String>,
+    pub runtime: Arc<NodeRuntime>,
+    shutdown_tx: watch::Sender<bool>,
+    _listen_guards: Vec<Box<dyn ListenGuard>>,
+    _lan: Option<LanDiscovery>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl EphemeralHandle {
+    /// Signals shutdown, aborts background tasks cleanly, closes active sessions, and releases listening sockets.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(lan) = self._lan {
+            lan.close();
+        }
+        for task in self.tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        let direct = self.runtime.direct_sessions.read().await.clone();
+        for s in direct {
+            let _ = s.session.close().await;
+        }
+        let hubs = self.runtime.hub_sessions.read().await.clone();
+        for h in hubs {
+            let _ = h.session.close().await;
+        }
+        drop(self._listen_guards);
     }
 }
 
@@ -164,38 +237,10 @@ impl NodeDaemon {
 
         // Start optional LAN UDP multicast peer discovery.
         let lan = if config.lan_discovery.enabled {
-            let addrs = filter_unspecified_addresses(&runtime.listen_addrs.read().await);
-            let lan_cfg = config.lan_discovery.to_wire_mesh_config(addrs);
-            let (lan, mut lan_rx) = LanDiscovery::bind(
-                lan_cfg,
-                runtime.identity.identity_port(),
-                Arc::clone(&runtime.clock),
+            Some(
+                spawn_lan_discovery_task(&config, &runtime, shutdown_rx.clone(), &mut tasks)
+                    .await?,
             )
-            .await?;
-            let rt_lan = Arc::clone(&runtime);
-            let mut srx = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = srx.changed() => {
-                            if *srx.borrow() {
-                                break;
-                            }
-                        }
-                        maybe_peer = lan_rx.recv() => {
-                            let Some(discovered) = maybe_peer else {
-                                break;
-                            };
-                            let _ = rt_lan
-                                .peers
-                                .admit_advert(&discovered.advert, rt_lan.clock.now_unix_ms())
-                                .await;
-                            rt_lan.maybe_auto_dial_advert(&discovered.advert).await;
-                        }
-                    }
-                }
-            }));
-            Some(lan)
         } else {
             None
         };
@@ -310,6 +355,121 @@ impl NodeDaemon {
         })
     }
 
+    /// Starts a lightweight in-process node session configured by `options` without binding an IPC socket or Web UI server.
+    pub async fn start_ephemeral(
+        config: NodeConfig,
+        options: EphemeralOptions,
+    ) -> Result<EphemeralHandle, NodeError> {
+        let runtime = NodeRuntime::open(config.clone()).await?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut guards: Vec<Box<dyn ListenGuard>> = Vec::new();
+        let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut listen_addr = None;
+
+        if options.bind_listener {
+            let (tls_tx, tls_rx) = mpsc::unbounded_channel::<Box<dyn Connection>>();
+            let on_tls: OnConnection = Arc::new(move |conn| {
+                let _ = tls_tx.send(conn);
+            });
+            let tls_transport = TlsTransport::new(runtime.identity.tls_identity())
+                .require_client_cert(config.require_client_cert);
+            let tls_guard = match tls_transport
+                .listen(&config.listen_addr, Arc::clone(&on_tls))
+                .await
+            {
+                Ok(guard) => guard,
+                Err(err) if is_addr_in_use_error(&err) => {
+                    let fallback = fallback_ephemeral_addr(&config.listen_addr);
+                    tls_transport.listen(&fallback, on_tls).await?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let bound = tls_guard.address();
+            listen_addr = Some(bound.clone());
+            guards.push(tls_guard);
+            runtime.listen_addrs.write().await.push(bound);
+            tasks.push(spawn_accept_loop(
+                tls_rx,
+                Arc::clone(&runtime),
+                None,
+                shutdown_rx.clone(),
+            ));
+        }
+
+        let lan = if options.bind_listener
+            && options.enable_lan_discovery
+            && config.lan_discovery.enabled
+        {
+            spawn_lan_discovery_task(&config, &runtime, shutdown_rx.clone(), &mut tasks)
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        if options.enable_tailscale_discovery && config.tailscale.enabled {
+            let provider: Arc<dyn TailscaleProvider> = Arc::new(CliTailscaleProvider);
+            tasks.push(spawn_tailscale_discovery(
+                Arc::clone(&runtime),
+                config.tailscale.clone(),
+                provider,
+                shutdown_rx.clone(),
+            ));
+        }
+
+        if options.connect_hubs {
+            let mut targets = Vec::new();
+            for hub_addr in &config.upstream_hubs {
+                let (clean, expected) = parse_peer_address(hub_addr);
+                let normalized = normalize_hub_url(&clean);
+                if !normalized.is_empty() {
+                    targets.push((normalized, expected));
+                }
+            }
+            if !targets.is_empty() {
+                let mut set = JoinSet::new();
+                let timeout = options.hub_connect_timeout;
+                for (normalized, expected) in targets {
+                    let rt = Arc::clone(&runtime);
+                    set.spawn(async move {
+                        let sess = tokio::time::timeout(
+                            timeout,
+                            rt.connect_hub_resolved(&normalized, expected),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                        (normalized, expected, sess)
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((normalized, expected, initial_session)) = joined
+                        && options.keep_hubs_alive
+                    {
+                        tasks.push(spawn_hub_reconnect_loop(
+                            Arc::clone(&runtime),
+                            normalized,
+                            expected,
+                            initial_session,
+                            true,
+                            shutdown_rx.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(EphemeralHandle {
+            actor_id: runtime.actor_id(),
+            listen_addr,
+            runtime,
+            shutdown_tx,
+            _listen_guards: guards,
+            _lan: lan,
+            tasks,
+        })
+    }
+
     /// Runs the node daemon in the foreground until `SIGINT`/`SIGTERM` or an IPC `Shutdown` command arrives.
     pub async fn run_foreground(config: NodeConfig) -> Result<(), NodeError> {
         let handle = Self::start(config).await?;
@@ -321,6 +481,62 @@ impl NodeDaemon {
         handle.shutdown().await;
         Ok(())
     }
+}
+
+fn is_addr_in_use_error(err: &wire_mesh_core::ports::CoreError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("address already in use") || lower.contains("addrinuse")
+}
+
+fn fallback_ephemeral_addr(listen_addr: &str) -> String {
+    if listen_addr.starts_with("127.0.0.1:") {
+        "127.0.0.1:0".to_owned()
+    } else if listen_addr.starts_with("[::1]:") {
+        "[::1]:0".to_owned()
+    } else if listen_addr.starts_with('[') {
+        "[::]:0".to_owned()
+    } else {
+        "0.0.0.0:0".to_owned()
+    }
+}
+
+async fn spawn_lan_discovery_task(
+    config: &NodeConfig,
+    runtime: &Arc<NodeRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> Result<LanDiscovery, NodeError> {
+    let addrs = filter_unspecified_addresses(&runtime.listen_addrs.read().await);
+    let lan_cfg = config.lan_discovery.to_wire_mesh_config(addrs);
+    let (lan, mut lan_rx) = LanDiscovery::bind(
+        lan_cfg,
+        runtime.identity.identity_port(),
+        Arc::clone(&runtime.clock),
+    )
+    .await?;
+    let rt_lan = Arc::clone(runtime);
+    tasks.push(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_peer = lan_rx.recv() => {
+                    let Some(discovered) = maybe_peer else {
+                        break;
+                    };
+                    let _ = rt_lan
+                        .peers
+                        .admit_advert(&discovered.advert, rt_lan.clock.now_unix_ms())
+                        .await;
+                    rt_lan.maybe_auto_dial_advert(&discovered.advert).await;
+                }
+            }
+        }
+    }));
+    Ok(lan)
 }
 
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
