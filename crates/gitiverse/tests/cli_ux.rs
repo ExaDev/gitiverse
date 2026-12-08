@@ -776,3 +776,215 @@ fn daemonless_peer_connect_clone_and_git_push_without_daemon() {
         "expected bob.txt in Alice FETCH_HEAD, got: {tip_files}"
     );
 }
+
+fn wait_for_child_exit(
+    child: &mut Child,
+    timeout: Duration,
+    context: &str,
+) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for {context}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_share_exits_cleanly_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    init_isolated_home(&home);
+    let _guard = DaemonGuard::new(home.clone());
+
+    let repo_dir = tmp.path().join("sigterm-repo");
+    init_committed_repo(&repo_dir);
+
+    let mut share_child = Command::new(gitiverse_bin())
+        .current_dir(&repo_dir)
+        .env("PATH", path_with_bin())
+        .args(["--home", home.to_str().unwrap(), "share", "--no-offline"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = share_child.stdout.take().unwrap();
+    let stderr = share_child.stderr.take().unwrap();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut collected = String::new();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            collected.push_str(&line);
+            line.clear();
+        }
+        collected
+    });
+
+    let mut stderr_collected = String::new();
+    let mut stderr_reader = BufReader::new(stderr);
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for share prompt on stderr: {stderr_collected}"
+        );
+        let mut line = String::new();
+        let n = stderr_reader.read_line(&mut line).unwrap();
+        assert!(
+            n > 0,
+            "share process exited before entering wait loop: {stderr_collected}"
+        );
+        stderr_collected.push_str(&line);
+        if stderr_collected.contains("Waiting for ") {
+            break;
+        }
+    }
+
+    // Give wait_for_live_share_completion one tick to enter tokio::select! and arm the SIGTERM listener.
+    std::thread::sleep(Duration::from_millis(75));
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &share_child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success(), "kill -TERM failed");
+
+    let exit_status = wait_for_child_exit(
+        &mut share_child,
+        Duration::from_secs(3),
+        "foreground share to exit on SIGTERM",
+    );
+    let mut rest_stderr = String::new();
+    let _ = std::io::Read::read_to_string(&mut stderr_reader, &mut rest_stderr);
+    stderr_collected.push_str(&rest_stderr);
+    let stdout_collected = stdout_handle.join().unwrap();
+
+    assert!(
+        exit_status.success(),
+        "expected clean zero exit on SIGTERM, got {exit_status}; stderr: {stderr_collected}"
+    );
+    assert!(
+        stderr_collected.contains("Share cancelled."),
+        "expected Share cancelled. on stderr, got: {stderr_collected}"
+    );
+    assert!(
+        !stderr_collected.contains("[d] move to background daemon"),
+        "non-TTY share should omit [d] prompt, got: {stderr_collected}"
+    );
+    assert!(
+        !stdout_collected.contains("local_web_link:"),
+        "daemonless share should omit local_web_link, got: {stdout_collected}"
+    );
+}
+
+#[test]
+fn offline_share_verbose_omits_local_web_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    init_isolated_home(&home);
+    let _guard = DaemonGuard::new(home.clone());
+
+    let repo_dir = tmp.path().join("offline-verbose-repo");
+    init_committed_repo(&repo_dir);
+
+    let out = Command::new(gitiverse_bin())
+        .current_dir(&repo_dir)
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "share",
+            "--offline",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "share --offline --verbose failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("invite_id:"), "missing invite_id: {stdout}");
+    assert!(stdout.contains("uri:"), "missing uri: {stdout}");
+    assert!(
+        !stdout.contains("local_web_link:"),
+        "offline daemonless share must omit local_web_link: {stdout}"
+    );
+}
+
+#[test]
+fn read_only_join_prints_git_pull_without_git_push() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_alice = tmp.path().join("alice-home");
+    let home_bob = tmp.path().join("bob-home");
+    init_isolated_home(&home_alice);
+    init_isolated_home(&home_bob);
+    let _guard_alice = DaemonGuard::new(home_alice.clone());
+    let _guard_bob = DaemonGuard::new(home_bob.clone());
+
+    let alice_repo = tmp.path().join("alice-repo");
+    init_committed_repo(&alice_repo);
+
+    let mut share_child = Command::new(gitiverse_bin())
+        .current_dir(&alice_repo)
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_alice.to_str().unwrap(),
+            "share",
+            "--no-offline",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let share_json = read_json_from_live_child(&mut share_child);
+    let invite_uri = share_json["data"]["uri"].as_str().unwrap().to_owned();
+
+    let bob_clone = tmp.path().join("bob-clone");
+    let join_out = Command::new(gitiverse_bin())
+        .env("PATH", path_with_bin())
+        .args([
+            "--home",
+            home_bob.to_str().unwrap(),
+            "join",
+            &invite_uri,
+            bob_clone.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        join_out.status.success(),
+        "bob join failed: {}",
+        String::from_utf8_lossy(&join_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&join_out.stdout);
+    assert!(
+        stdout.contains("&& git pull"),
+        "expected read-only next hint to include git pull: {stdout}"
+    );
+    assert!(
+        !stdout.contains("git push"),
+        "read-only join must not suggest git push: {stdout}"
+    );
+
+    let exit_status = wait_for_child_exit(
+        &mut share_child,
+        Duration::from_secs(10),
+        "alice foreground share after read-only join",
+    );
+    assert!(exit_status.success());
+}

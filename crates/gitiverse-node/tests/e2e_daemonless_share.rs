@@ -222,6 +222,27 @@ async fn ephemeral_share_host_and_joiner_sync_over_relay_and_emit_sync_ack() {
             .unwrap()
     );
 
+    assert_share_sync_events(
+        &alice.runtime,
+        &mut events_rx,
+        repo_id,
+        &invite.record.invite_id_hex,
+        bob.actor_id,
+    )
+    .await;
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+    hub.shutdown().await;
+}
+
+async fn assert_share_sync_events(
+    alice_runtime: &NodeRuntime,
+    events_rx: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    repo_id: RepoId,
+    expected_invite_id_hex: &str,
+    bob_actor: gitiverse_core::ActorId,
+) {
     let mut saw_redeemed = false;
     let mut saw_pack_sent = false;
     let mut saw_sync_ack = false;
@@ -236,25 +257,22 @@ async fn ephemeral_share_host_and_joiner_sync_over_relay_and_emit_sync_ack() {
                     peer,
                     ..
                 } if ev_repo == repo_id
-                    && invite_id_hex == invite.record.invite_id_hex
-                    && peer == bob.actor_id =>
+                    && invite_id_hex == expected_invite_id_hex
+                    && peer == bob_actor =>
                 {
                     saw_redeemed = true;
                 }
                 NodeEvent::PackSent {
                     repo_id: ev_repo,
                     peer,
-                } if ev_repo == repo_id && peer == bob.actor_id => {
+                } if ev_repo == repo_id && peer == bob_actor => {
                     saw_pack_sent = true;
                 }
                 NodeEvent::SyncAck {
                     repo_id: ev_repo,
                     invite_id_hex: Some(id),
                     peer: Some(peer),
-                } if ev_repo == repo_id
-                    && id == invite.record.invite_id_hex
-                    && peer == bob.actor_id =>
-                {
+                } if ev_repo == repo_id && id == expected_invite_id_hex && peer == bob_actor => {
                     saw_sync_ack = true;
                 }
                 _ => {}
@@ -265,20 +283,13 @@ async fn ephemeral_share_host_and_joiner_sync_over_relay_and_emit_sync_ack() {
     assert!(saw_pack_sent, "missing PackSent event");
     assert!(saw_sync_ack, "missing SyncAck event");
     assert_eq!(
-        alice
-            .runtime
-            .invite_received_by(&invite.record.invite_id_hex),
-        vec![bob.actor_id]
+        alice_runtime.invite_received_by(expected_invite_id_hex),
+        vec![bob_actor]
     );
-    alice
-        .runtime
+    alice_runtime
         .wait_for_outbound_transfers(Duration::from_secs(5))
         .await;
-    assert_eq!(alice.runtime.active_outbound_transfers(), 0);
-
-    bob.shutdown().await;
-    alice.shutdown().await;
-    hub.shutdown().await;
+    assert_eq!(alice_runtime.active_outbound_transfers(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -533,4 +544,99 @@ async fn ephemeral_node_dials_persisted_peer_addresses_after_restart() {
 
     bob2.shutdown().await;
     alice.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_join_over_hub_only_succeeds_without_pre_waiting_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub_dir = tmp.path().join("hub");
+    let alice_dir = tmp.path().join("alice");
+    let bob_dir = tmp.path().join("bob");
+    let scratch_dir = tmp.path().join("scratch");
+
+    let mut hub_cfg = base_node_config(&hub_dir);
+    hub_cfg.enable_relay_hub = true;
+    let hub = NodeDaemon::start(hub_cfg).await.unwrap();
+
+    let mut alice_cfg = base_node_config(&alice_dir);
+    alice_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+    let alice = NodeDaemon::start_ephemeral(alice_cfg, EphemeralOptions::share_host())
+        .await
+        .unwrap();
+
+    let mut events_rx = alice.runtime.subscribe_events();
+    let state = alice
+        .runtime
+        .repos
+        .create_repo(
+            "ephemeral-hub-no-prewait",
+            "Hub directory race regression test",
+            RepoVisibility::Private,
+            MergePolicy::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let repo_id = state.repo_id;
+
+    let (commit_1, pack_1) = commit_pack(
+        &scratch_dir,
+        "hello.txt",
+        "hub no prewait v1\n",
+        None,
+        "initial commit",
+    );
+    let _ = alice
+        .runtime
+        .repos
+        .push_local(
+            &repo_id,
+            &pack_1,
+            &[RefUpdateSpec {
+                ref_name: "refs/heads/main".to_owned(),
+                expected_old_oid: None,
+                new_oid: Some(commit_1.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let invite = alice
+        .runtime
+        .create_invite(repo_id, CAP_READ, 3_600, 1, None, false, None)
+        .await
+        .unwrap();
+    let parsed = InvitePayload::parse_any_link(&invite.uri).unwrap();
+
+    let mut bob_cfg = base_node_config(&bob_dir);
+    bob_cfg.upstream_hubs = vec![hub.listen_addr.clone()];
+    let bob = NodeDaemon::start_ephemeral(bob_cfg, EphemeralOptions::outbound_only())
+        .await
+        .unwrap();
+
+    // Immediately redeem after start_ephemeral without pre-waiting for a relayed route.
+    let redeemed = bob.runtime.redeem_invite(&parsed).await.unwrap();
+    assert_eq!(redeemed.redeemed_via, "live");
+    assert_eq!(redeemed.repo.repo_id, repo_id);
+    assert!(
+        bob.runtime
+            .repos
+            .git_store(&repo_id)
+            .object_exists(&commit_1)
+            .await
+            .unwrap()
+    );
+
+    assert_share_sync_events(
+        &alice.runtime,
+        &mut events_rx,
+        repo_id,
+        &invite.record.invite_id_hex,
+        bob.actor_id,
+    )
+    .await;
+
+    bob.shutdown().await;
+    alice.shutdown().await;
+    hub.shutdown().await;
 }

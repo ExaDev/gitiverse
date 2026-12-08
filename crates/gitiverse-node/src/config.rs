@@ -146,6 +146,7 @@ impl From<&MailboxLimitsConfig> for MailboxLimits {
 
 /// Optional CI worker configuration and opt-in `LocalProcessAllowlist`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CiConfig {
     pub enabled: bool,
     pub allow_local_process: bool,
@@ -645,5 +646,24 @@ mod tests {
         assert!(is_loopback_hub("[::1]:9418"));
         assert!(!is_loopback_hub("wss://mesh.exadev.io/"));
         assert!(!is_loopback_hub("100.64.0.10:9418"));
+    }
+
+    #[test]
+    fn partial_ci_toml_parses_with_defaults_for_omitted_fields() {
+        let raw = r#"
+data_dir = "/tmp/gitiverse-ci-test"
+listen_addr = "127.0.0.1:9418"
+
+[ci]
+enabled = true
+allow_local_process = true
+"#;
+        let parsed: NodeConfig = toml::from_str(raw).unwrap();
+        assert!(parsed.ci.enabled);
+        assert!(parsed.ci.allow_local_process);
+        assert!(parsed.ci.allowed_repos.is_empty());
+        assert!(parsed.ci.allowed_signers.is_empty());
+        assert!(parsed.ci.trusted_runners.is_empty());
+        assert!(!parsed.ci.container_fallback);
     }
 }
