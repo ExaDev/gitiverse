@@ -90,7 +90,7 @@ gitiverse share --detach
 
 2. Open the printed `https://exadev.github.io/gitiverse/open#<payload>` URL in any browser to inspect the repository without installing `gitiverse`. The viewer renders invite metadata locally on load, waits for you to click **Inspect in browser** before touching the network, verifies the manifest, signed refs, commit tree, issues, pull requests, and CI checks in-browser, caches the redeemed credential in IndexedDB so reloads do not re-spend single-use links, and acknowledges completion (`sync.ack`) so a foreground `gitiverse share` sender knows delivery finished.
 
-3. Or accept and clone the repository in a terminal on another machine (`join`, `clone`, `repo sync`, and plain `git` commands all work without a running daemon, and automatically reuse one if present):
+3. Or accept and clone the repository in a terminal on another machine (`join`, `clone`, `repo sync`, and plain `git` commands all work without a running daemon and automatically reuse one if present; writes via `git push` replicate to online/connected peers or a running daemon, while offline replication covers published invites):
 
 ```sh
 gitiverse join 'https://exadev.github.io/gitiverse/open#<payload>' [DEST]
@@ -102,15 +102,15 @@ gitiverse clone 'gitiverse://invite#<payload>' [DEST]
 
 ### Invites, Capabilities, and Revocation
 
-When run inside a Git working tree without `--repo` (which takes `gitiverse:<repo-hex>`), `gitiverse share` creates a private repository (or reuses an existing `gitiverse` remote idempotently unless `--new` is passed), configures the `gitiverse` remote (`--remote <NAME>` or `--no-remote`), sets `lfs.locksverify false` where appropriate so `git-lfs` never stalls pushes, pushes all local branches and tags, and publishes an encrypted offline snapshot to connected `HubMailbox` relays unless `--no-offline` or `--offline` is passed. In daemonless mode, `gitiverse share` waits until `--max-uses` recipients finish receiving the repository (`d` hands over cleanly to a background daemon, `Ctrl+C` cancels), while `--wait` (`-w`) also waits for receipt when delegating to an already-running daemon. Pass `--verbose` (`-v`) to print the invite ID, local Web UI link, and raw `gitiverse://` URI, or `--offline` (`GITIVERSE_OFFLINE=1`) to prepare local state without touching the network.
+When run inside a Git working tree without `--repo` (which takes `gitiverse:<repo-hex>`), `gitiverse share` creates a private repository (or reuses an existing `gitiverse` remote idempotently unless `--new` is passed; `--new` preserves an existing remote unless `--remote <NAME>` or `--no-remote` is also passed), configures the `gitiverse` remote (`--remote <NAME>` or `--no-remote`), sets `lfs.locksverify false` where appropriate so `git-lfs` never stalls pushes, pushes all local branches and tags, and publishes an encrypted offline snapshot to connected `HubMailbox` relays unless `--no-offline` or `--offline` is passed. In daemonless mode, `gitiverse share` waits until `--max-uses` recipients finish receiving the repository (`d` in an interactive TTY hands over cleanly to a background daemon, `Ctrl+C` or `SIGTERM` cancels; non-TTY invocations omit `[d]`, so pass `--detach` in scripts), while `--wait` (`-w`) also waits for receipt when delegating to an already-running daemon. Pass `--verbose` (`-v`) to print the invite ID and raw `gitiverse://` URI (plus `local_web_link` when a background daemon is running), or `--offline` (`GITIVERSE_OFFLINE=1`) to prepare local state without touching the network.
 
-Collaborators can only re-share repositories if granted `--delegations <N>` (`1` for live re-sharing, `2` to permit publishing offline mailbox invites), and delegated non-maintainer users must pass `--cap` matching the exact capability granted in their invitation (for example `gitiverse share --cap write` when invited with `--cap write --delegations 1`, because `gitiverse share` defaults to `--cap read` and a `write` token does not authorise minting a `read` invite):
+Collaborators can only re-share repositories if granted `--delegations <N>` (`1` with `--no-offline` for live re-sharing, or `2` to allow recipients to re-share after redeeming an offline `HubMailbox` invite), and delegated non-maintainer users must pass `--cap` matching the exact capability granted in their invitation (for example `gitiverse share --cap write` when invited with `--cap write --delegations 2` or live `--cap write --delegations 1 --no-offline`, because `gitiverse share` defaults to `--cap read` and a `write` token does not authorise minting a `read` invite):
 
 ```sh
-# Allow collaborators to push and onboard one downstream contributor each:
-gitiverse share --cap write --delegations 1
+# Allow collaborators to push and re-share after offline or live joins (use --delegations 1 --no-offline for live-only re-sharing):
+gitiverse share --cap write --delegations 2
 
-# Allow multi-use onboarding links or public repository discovery:
+# Allow multi-use onboarding links, or create a new public repository (--public applies only on creation; use `repo visibility public` on existing repos):
 gitiverse share --max-uses 5 --expires 7d
 gitiverse share --public
 
@@ -118,21 +118,21 @@ gitiverse share --public
 gitiverse share --wait
 gitiverse share --offline --no-offline
 
-# Audit or revoke active invitations (propagates online and to offline HubMailboxes):
+# Audit active invitations (`uses` tracks live redemptions; `offline_mailbox` pulls happen without contacting the issuer) or revoke them:
 gitiverse invite list
 gitiverse invite revoke <invite-id-hex>
 ```
 
 ### Collaborators, Governance, and Diverged Peer Branches
 
-Inside any working tree with a `gitiverse://` remote, `gitiverse repo` subcommands automatically infer the repository ID; outside a checkout, `repo info` and `repo sync` require the `gitiverse:<repo-hex>` prefix, while `repo visibility`, `repo maintainer`, and `repo clone` also accept bare 64-character hex IDs:
+Inside any working tree with a `gitiverse://` remote, `gitiverse repo` subcommands automatically infer the repository ID; outside a checkout, `repo info` and `repo sync` require the `gitiverse:<repo-hex>` prefix, while `repo visibility`, `repo maintainer add/remove <actor-id> [<repo-hex>]`, and `repo clone` also accept bare 64-character hex IDs:
 
 ```sh
 gitiverse repo info
 gitiverse repo sync
 gitiverse repo visibility public
-gitiverse repo maintainer add <actor-id>
-gitiverse repo maintainer remove <actor-id>
+gitiverse repo maintainer add <actor-id> [<repo-hex>]
+gitiverse repo maintainer remove <actor-id> [<repo-hex>]
 ```
 
 When two peers commit concurrently on separate nodes, replication preserves every diverged branch non-destructively under `refs/peers/<signer>/heads/<branch>` instead of rejecting or overwriting history. Running `git fetch` or `gitiverse repo info` prints ready-to-run `git fetch <remote> refs/peers/... && git merge FETCH_HEAD` hints.
@@ -154,7 +154,7 @@ The repository also includes a native Swift universal (`arm64` + `x86_64`) handl
 
 ### Optional Daemon Configuration, Custom Homes, and Local Web UI
 
-Commands run without a background daemon by default, starting temporary in-process networking when needed and reusing an already-running daemon socket automatically whenever present. Run `gitiverse daemon start` when you want continuous peer hosting, periodic background sync, a persistent direct mTLS endpoint, or the local Web UI on `http://127.0.0.1:9420/`. By default a node stores its identity and data in `$GITIVERSE_HOME` (default `~/.local/share/gitiverse`), listens on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, and enables Tailscale and UDP LAN discovery (`47777`):
+Commands run without a background daemon by default, starting temporary in-process networking when needed and reusing an already-running daemon socket automatically whenever present. Run `gitiverse daemon start` when you want continuous peer hosting (so peers can push to or pull from your node later when no live `share` session is active), periodic background sync, a persistent direct mTLS endpoint, or the local Web UI on `http://127.0.0.1:9420/`. By default a node stores its identity and data in `$GITIVERSE_HOME` (default `~/.local/share/gitiverse`), listens on `0.0.0.0:9418`, connects to `wss://mesh.exadev.io/`, and enables Tailscale and UDP LAN discovery (`47777`):
 
 ```sh
 # Start detached background daemon logging to <home>/daemon.log:
@@ -169,10 +169,10 @@ gitiverse daemon stop
 gitiverse web --listen 127.0.0.1:9420
 ```
 
-Configure custom listeners, relay hubs, or isolated local test nodes before starting with `gitiverse init` (passing `--no-hub --no-tailscale --no-lan` gives fast local-only tests without connecting to public hub peers, and re-running `gitiverse init` updates `config.toml` directly):
+Configure custom listeners, relay hubs, or isolated local test nodes before starting with `gitiverse init` (passing `--no-hub --no-tailscale --no-lan` gives fast local-only tests without connecting to public hub peers, and re-running `gitiverse init` updates `config.toml` directly; give two local `GITIVERSE_HOME` nodes distinct loopback `--listen 127.0.0.1:<port>` addresses because the wildcard `0.0.0.0:9418` omits `direct-addr` from invites, making live `--no-offline` depend on hub/LAN/Tailscale discovery):
 
 ```sh
-# Isolated single-node or multi-daemon local test configuration:
+# Isolated single-node or multi-daemon local test configuration (use distinct ports per local home, e.g. 19418 and 19419):
 gitiverse init --no-hub --no-tailscale --no-web --no-lan --listen 127.0.0.1:9418
 
 # Point a separate node home at a self-hosted hub:
@@ -198,7 +198,7 @@ git remote add origin gitiverse://<repo-hex>
 git push -u origin main
 ```
 
-When a peer has not synced the repository yet, fetch it by ID via `gitiverse clone` (after connecting or on the same hub/tailnet/LAN; run `gitiverse id` on the host node for its `ActorId`):
+When a peer has not synced the repository yet, fetch it by ID via `gitiverse clone` (after connecting or on the same hub/tailnet/LAN; `peer connect` and pushing to a `gitiverse://<peer-actor>/<repo-hex>` remote require the target peer's listener or daemon to be online, and `gitiverse id` prints a node's `ActorId`):
 
 ```sh
 gitiverse peer connect 192.0.2.10:9418
@@ -226,7 +226,7 @@ gitiverse checks list gitiverse:<repo-hex> --commit "$(git rev-parse HEAD)"
 gitiverse checks attest gitiverse:<repo-hex> --commit "$(git rev-parse HEAD)" --job test --status pass
 ```
 
-Declarative workflows live in `.gitiverse/ci.yml`, `.gitiverse/ci.yaml`, or `.gitiverse/ci.toml`. Jobs run inside hardened `docker run --network=none --read-only` containers when `image` is set, or via opt-in local host execution when `--ci --ci-allow-local` is set alongside `allow_local_process: true` in the job and `[ci]` allowlists in `$GITIVERSE_HOME/config.toml`:
+Declarative workflows live in `.gitiverse/ci.yml`, `.gitiverse/ci.yaml`, or `.gitiverse/ci.toml`. Jobs run inside hardened `docker run --network=none --read-only` containers when `image` is set, or via opt-in local host execution when `gitiverse init --ci --ci-allow-local` is set alongside `allow_local_process: true` in the job and `[ci]` allowlists in `$GITIVERSE_HOME/config.toml` (omitted fields such as `trusted_runners` and `container_fallback` use safe defaults):
 
 ```yaml
 # .gitiverse/ci.yml

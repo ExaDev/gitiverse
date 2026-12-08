@@ -534,7 +534,7 @@ impl NodeRuntime {
                 .collect();
         }
         let mut set = tokio::task::JoinSet::new();
-        for target in targets {
+        for &target in &targets {
             if self.resolve_route(&target).await.is_some() {
                 continue;
             }
@@ -568,6 +568,22 @@ impl NodeRuntime {
                 while set.join_next().await.is_some() {}
             })
             .await;
+        }
+        // When only upstream hubs are available, wait briefly for directory gossip to populate peer routes.
+        if !targets.is_empty() && !self.hub_sessions.read().await.is_empty() {
+            for _ in 0..30 {
+                let mut resolved = false;
+                for &t in &targets {
+                    if self.resolve_route(&t).await.is_some() {
+                        resolved = true;
+                        break;
+                    }
+                }
+                if resolved {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 
@@ -4302,15 +4318,12 @@ impl NodeRuntime {
             .await;
         }
 
-        // When connecting asynchronously to configured upstream hubs on daemon startup, give the initial directory sync a brief window.
+        // Wait briefly for configured upstream hubs to connect and exchange directory routes.
         if self.resolve_route(&payload.peer_actor).await.is_none()
-            && self.hub_sessions.read().await.is_empty()
             && !self.config.read().await.upstream_hubs.is_empty()
         {
             for _ in 0..40 {
-                if self.resolve_route(&payload.peer_actor).await.is_some()
-                    || !self.hub_sessions.read().await.is_empty()
-                {
+                if self.resolve_route(&payload.peer_actor).await.is_some() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

@@ -2383,15 +2383,26 @@ fn spawn_share_keypress_listener() -> tokio::sync::mpsc::UnboundedReceiver<Share
     ctrl_rx
 }
 
-fn print_share_invite_output(
-    res: InviteCreateResult,
+struct ShareOutputContext {
     bound_remote: Option<String>,
     remote_url: Option<String>,
     upstream_branch: Option<String>,
     reused_repo: bool,
+    web_running: bool,
     verbose: bool,
     json: bool,
-) {
+}
+
+fn print_share_invite_output(res: InviteCreateResult, ctx: ShareOutputContext) {
+    let ShareOutputContext {
+        bound_remote,
+        remote_url,
+        upstream_branch,
+        reused_repo,
+        web_running,
+        verbose,
+        json,
+    } = ctx;
     if json {
         #[derive(Serialize)]
         struct ShareInviteOut {
@@ -2461,7 +2472,9 @@ fn print_share_invite_output(
     write_stdout_line(&format!("  or CLI: gitiverse join '{}'", res.uri));
     if verbose {
         write_stdout_line(&format!("  invite_id:      {}", res.record.invite_id_hex));
-        write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
+        if web_running {
+            write_stdout_line(&format!("  local_web_link: {}", res.local_web_url));
+        }
         write_stdout_line(&format!("  uri:            {}", res.uri));
     }
     let _ = std::io::stdout().flush();
@@ -2645,6 +2658,7 @@ async fn wait_for_daemon_invite_delivery(
     expires_secs: u64,
     json: bool,
 ) -> Result<(), NodeError> {
+    let mut shutdown = ShutdownSignal::arm();
     if !json {
         eprintln!(
             "Waiting for {max_uses} recipient(s) to receive this repository from background daemon... [Ctrl+C] stop waiting"
@@ -2662,7 +2676,7 @@ async fn wait_for_daemon_invite_delivery(
             return Ok(());
         }
         tokio::select! {
-            _ = wait_for_web_shutdown_signal() => {
+            _ = shutdown.wait() => {
                 return Ok(());
             }
             _ = ticker.tick() => {
@@ -2718,6 +2732,7 @@ async fn wait_for_live_share_completion(
     expires_secs: u64,
     json: bool,
 ) -> Result<bool, NodeError> {
+    let mut shutdown = ShutdownSignal::arm();
     let mut events_rx = ephemeral.runtime.subscribe_events();
     let _raw_guard = TerminalRawGuard::enter();
     let mut ctrl_rx = spawn_share_keypress_listener();
@@ -2785,7 +2800,7 @@ async fn wait_for_live_share_completion(
                     }
                 }
             }
-            _ = wait_for_web_shutdown_signal() => {
+            _ = shutdown.wait() => {
                 if !json {
                     eprintln!("Share cancelled.");
                 }
@@ -2906,13 +2921,13 @@ async fn handle_share(
         ));
     }
 
-    let mut daemon_running = query_daemon_status(data_dir).await.is_some();
-    if !daemon_running && args.detach {
+    let mut daemon_status = query_daemon_status(data_dir).await;
+    if daemon_status.is_none() && args.detach {
         ensure_daemon_for_command(data_dir, args.no_autostart, json).await?;
-        daemon_running = true;
+        daemon_status = query_daemon_status(data_dir).await;
     }
 
-    if daemon_running {
+    if let Some(status) = daemon_status {
         let (repo_id, bound_remote, remote_url, upstream_branch, reused_repo) =
             prepare_share_repo(data_dir, &args, true, false).await?;
         let payload = call_ipc(
@@ -2937,12 +2952,15 @@ async fn handle_share(
         let invite_id_hex = res.record.invite_id_hex.clone();
         print_share_invite_output(
             res,
-            bound_remote,
-            remote_url,
-            upstream_branch,
-            reused_repo,
-            args.verbose,
-            json,
+            ShareOutputContext {
+                bound_remote,
+                remote_url,
+                upstream_branch,
+                reused_repo,
+                web_running: status.web_listen_addr.is_some(),
+                verbose: args.verbose,
+                json,
+            },
         );
         if args.wait {
             wait_for_daemon_invite_delivery(
@@ -2976,12 +2994,15 @@ async fn handle_share(
             .await?;
         print_share_invite_output(
             res,
-            bound_remote,
-            remote_url,
-            upstream_branch,
-            reused_repo,
-            args.verbose,
-            json,
+            ShareOutputContext {
+                bound_remote,
+                remote_url,
+                upstream_branch,
+                reused_repo,
+                web_running: false,
+                verbose: args.verbose,
+                json,
+            },
         );
         if !json {
             eprintln!("Offline mode: invite created locally without starting a live share host.");
@@ -3013,12 +3034,15 @@ async fn handle_share(
     let initial_uses = res.record.uses;
     print_share_invite_output(
         res,
-        bound_remote,
-        remote_url,
-        upstream_branch,
-        reused_repo,
-        args.verbose,
-        json,
+        ShareOutputContext {
+            bound_remote,
+            remote_url,
+            upstream_branch,
+            reused_repo,
+            web_running: false,
+            verbose: args.verbose,
+            json,
+        },
     );
 
     let hand_over = wait_for_live_share_completion(
@@ -3120,10 +3144,12 @@ async fn redeem_and_maybe_clone(
         write_stdout_line(&format!("  capability: {}", out.capability));
         if let Some(d) = &out.dest {
             write_stdout_line(&format!("  cloned_to:  {}", d.display()));
-            write_stdout_line(&format!(
-                "  next:       cd {} && git pull / git push",
-                d.display()
-            ));
+            let next_cmd = if out.capability == CAP_READ {
+                "git pull"
+            } else {
+                "git pull / git push"
+            };
+            write_stdout_line(&format!("  next:       cd {} && {next_cmd}", d.display()));
         } else {
             write_stdout_line(&format!(
                 "  clone:      git clone gitiverse://{}",
@@ -3764,25 +3790,61 @@ fn print_payload(json: bool, payload: &IpcPayload) {
     }
 }
 
-async fn wait_for_web_shutdown_signal() {
+/// Persistent `SIGINT`/`SIGTERM` listener that stays registered across select iterations.
+struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn arm() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .ok(),
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .ok(),
             }
         }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            match (self.sigint.as_mut(), self.sigterm.as_mut()) {
+                (Some(sigint), Some(sigterm)) => {
+                    tokio::select! {
+                        _ = sigint.recv() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                (Some(sigint), None) => {
+                    let _ = sigint.recv().await;
+                }
+                (None, Some(sigterm)) => {
+                    let _ = sigterm.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
+}
+
+async fn wait_for_web_shutdown_signal() {
+    ShutdownSignal::arm().wait().await;
 }
 
 #[cfg(test)]

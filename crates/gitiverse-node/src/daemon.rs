@@ -132,15 +132,15 @@ impl EphemeralHandle {
         }
         for task in self.tasks {
             task.abort();
-            let _ = task.await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
         }
         let direct = self.runtime.direct_sessions.read().await.clone();
         for s in direct {
-            let _ = s.session.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), s.session.close()).await;
         }
         let hubs = self.runtime.hub_sessions.read().await.clone();
         for h in hubs {
-            let _ = h.session.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), h.session.close()).await;
         }
         drop(self._listen_guards);
     }
