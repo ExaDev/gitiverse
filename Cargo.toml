@@ -10,18 +10,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ExaDev/gitiverse"
 homepage = "https://github.com/ExaDev/gitiverse"
 
 [workspace.dependencies]
-gitiverse-core = { path = "crates/gitiverse-core", version = "0.3.4" }
-gitiverse-git = { path = "crates/gitiverse-git", version = "0.3.4" }
-gitiverse-cob = { path = "crates/gitiverse-cob", version = "0.3.4" }
-gitiverse-ci = { path = "crates/gitiverse-ci", version = "0.3.4" }
-gitiverse-node = { path = "crates/gitiverse-node", version = "0.3.4" }
+gitiverse-core = { path = "crates/gitiverse-core", version = "0.3.5" }
+gitiverse-git = { path = "crates/gitiverse-git", version = "0.3.5" }
+gitiverse-cob = { path = "crates/gitiverse-cob", version = "0.3.5" }
+gitiverse-ci = { path = "crates/gitiverse-ci", version = "0.3.5" }
+gitiverse-node = { path = "crates/gitiverse-node", version = "0.3.5" }
 wire-mesh-core = { version = "0.1.0", default-features = false }
 wire-mesh-wire = "0.1.0"
 aes-gcm = "0.10"

@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "clap",
  "gitiverse-ci",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse-ci"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "gitiverse-core",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse-cob"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "gitiverse-core",
  "gitiverse-git",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "hex",
  "minicbor",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse-git"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "hex",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "gitiverse-node"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes-gcm",
  "async-trait",
