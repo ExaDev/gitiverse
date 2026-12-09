@@ -1,13 +1,22 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    echo "Usage: $0 <version> <cask_zip_sha256>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "Usage: $0 <version> <cask_zip_sha256> [--ad-hoc]" >&2
     exit 1
 fi
 
 VERSION="${1#v}"
 CASK_SHA="$2"
+AD_HOC="false"
+
+if [ "$#" -eq 3 ]; then
+    if [ "$3" != "--ad-hoc" ]; then
+        echo "error: unknown option '$3' (expected --ad-hoc)" >&2
+        exit 1
+    fi
+    AD_HOC="true"
+fi
 
 if [ -z "$VERSION" ]; then
     echo "error: version must not be empty" >&2
@@ -40,12 +49,20 @@ cask "gitiverse" do
   depends_on macos: ">= :ventura"
 
   app "Gitiverse.app"
+EOF
+
+if [ "$AD_HOC" = "true" ]; then
+    cat >> "$TMP_PATH" <<'EOF'
 
   caveats <<~EOS
     Gitiverse.app is ad-hoc signed rather than Apple notarised.
     Install with --no-quarantine, or clear the quarantine attribute after installation:
       xattr -dr com.apple.quarantine /Applications/Gitiverse.app
   EOS
+EOF
+fi
+
+cat >> "$TMP_PATH" <<'EOF'
 end
 EOF
 

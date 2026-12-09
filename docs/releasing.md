@@ -13,7 +13,7 @@ Releasable Conventional Commits landing on `main` trigger [ci.yml](../.github/wo
 
 ## macOS Handler App and Homebrew Cask
 
-Each PR and `main` run builds and validates an unsigned universal (`arm64` + `x86_64`) `Gitiverse.app` bundle from [`macos/GitiverseHandler/`](../macos/GitiverseHandler/) using `scripts/build-macos-app.sh --unsigned`. Signed, notarised, and stapled `Gitiverse-macos.zip` Cask releases (`scripts/render-cask.sh` generating `Casks/gitiverse.rb`) run automatically once the five Apple Developer ID and notarisation GitHub Actions secrets (`APPLE_DEVELOPER_ID_CERT_P12`, `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) are configured.
+Each PR and `main` run builds and validates an ad-hoc signed universal (`arm64` + `x86_64`) `Gitiverse.app` bundle from [`macos/GitiverseHandler/`](../macos/GitiverseHandler/) using `scripts/build-macos-app.sh --ad-hoc`. Release runs always package `Gitiverse-macos.zip` (plus `Gitiverse-macos.zip.sha256`) and render `Casks/gitiverse.rb` via `scripts/render-cask.sh`, using Developer ID signing, notarisation, and stapling when the five Apple GitHub Actions secrets (`APPLE_DEVELOPER_ID_CERT_P12`, `APPLE_DEVELOPER_ID_PASSWORD`, `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) are configured, or falling back to ad-hoc signing with Gatekeeper quarantine caveats otherwise.
 
 ## Publishing Crates to `crates.io`
 
@@ -27,7 +27,7 @@ Pushes to `main` modifying `docs/**`, `web-viewer/**`, or [pages.yml](../.github
 
 ## Release Script Self-Test
 
-Verify version-stamping, SemVer bumping, Cask rendering, and unsigned universal macOS app bundling locally:
+Verify version-stamping, SemVer bumping, Cask rendering, and ad-hoc signed universal macOS app bundling locally:
 
 ```sh
 bash scripts/test-release-scripts.sh

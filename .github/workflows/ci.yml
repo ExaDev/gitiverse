@@ -405,6 +405,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 30
+    outputs:
+      signing_mode: ${{ steps.secrets.outputs.ready == 'true' && 'developer-id' || 'ad-hoc' }}
     steps:
       - name: Check out gitiverse
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -517,6 +519,7 @@ jobs:
           TAG: ${{ needs.plan-release.outputs.tag }}
           VERSION: ${{ needs.plan-release.outputs.version }}
           EXPECTED_SHA: ${{ github.sha }}
+          CASK_SIGNING_MODE: ${{ needs.build-macos-cask.outputs.signing_mode }}
         run: |
           set -euo pipefail
           cd repo
@@ -543,7 +546,11 @@ jobs:
           if [ -f ../artifacts/Gitiverse-macos.zip ]; then
             test -f ../artifacts/Gitiverse-macos.zip.sha256
             cask_sha="$(awk '{print $1}' ../artifacts/Gitiverse-macos.zip.sha256)"
-            ./scripts/render-cask.sh "$VERSION" "$cask_sha"
+            if [ "$CASK_SIGNING_MODE" = "ad-hoc" ]; then
+              ./scripts/render-cask.sh "$VERSION" "$cask_sha" --ad-hoc
+            else
+              ./scripts/render-cask.sh "$VERSION" "$cask_sha"
+            fi
             ruby -c Casks/gitiverse.rb
             git add Casks/gitiverse.rb
           fi
