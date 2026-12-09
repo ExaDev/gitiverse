@@ -41,11 +41,13 @@ Each magic link stores its 128-bit single-use secret strictly inside the URL `#f
 
 ### Homebrew Tap (macOS and Linux)
 
-Install released binaries cleanly through the self-hosted tap in [Formula/gitiverse.rb](Formula/gitiverse.rb):
+Install released binaries cleanly through the self-hosted tap in [Formula/gitiverse.rb](Formula/gitiverse.rb) (and on macOS, optionally install the ad-hoc signed `Gitiverse.app` URL handler Cask):
 
 ```sh
 brew tap exadev/gitiverse https://github.com/ExaDev/gitiverse
 brew install exadev/gitiverse/gitiverse
+# Optional macOS gitiverse:// URL handler Cask (ad-hoc signed, depends on the formula):
+brew install --cask --no-quarantine exadev/gitiverse/gitiverse
 ```
 
 To build the latest `main` commit from source via Homebrew:
@@ -150,7 +152,7 @@ gitiverse open --no-browser 'gitiverse://invite#<payload>'
 gitiverse open --accept 'gitiverse://invite#<payload>'
 ```
 
-The repository also includes a native Swift universal (`arm64` + `x86_64`) handler bundle source under [macos/GitiverseHandler/](macos/GitiverseHandler/), built on every CI run. Signed and notarised Homebrew Cask builds are tracked separately in [issue #5](https://github.com/ExaDev/gitiverse/issues/5).
+The repository also ships an ad-hoc signed universal (`arm64` + `x86_64`) handler bundle from [macos/GitiverseHandler/](macos/GitiverseHandler/) via `Casks/gitiverse.rb` on release (`brew install --cask --no-quarantine exadev/gitiverse/gitiverse`, or clear Gatekeeper quarantine with `xattr -dr com.apple.quarantine /Applications/Gitiverse.app` when installed without `--no-quarantine`).
 
 ### Optional Daemon Configuration, Custom Homes, and Local Web UI
 

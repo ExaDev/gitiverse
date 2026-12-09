@@ -40,6 +40,12 @@ cask "gitiverse" do
   depends_on macos: ">= :ventura"
 
   app "Gitiverse.app"
+
+  caveats <<~EOS
+    Gitiverse.app is ad-hoc signed rather than Apple notarised.
+    Install with --no-quarantine, or clear the quarantine attribute after installation:
+      xattr -dr com.apple.quarantine /Applications/Gitiverse.app
+  EOS
 end
 EOF
 

@@ -107,7 +107,7 @@ jobs:
           fi
 
   macos-app:
-    name: Build Unsigned macOS Handler App
+    name: Build macOS Handler App
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -116,8 +116,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and verify unsigned universal Gitiverse.app
-        run: bash scripts/build-macos-app.sh 0.0.0 "$RUNNER_TEMP/macos-app" --unsigned
+      - name: Build and verify ad-hoc signed universal Gitiverse.app
+        run: bash scripts/build-macos-app.sh 0.0.0 "$RUNNER_TEMP/macos-app" --ad-hoc
 
   crates:
     name: Crates Packaging Check
@@ -400,7 +400,7 @@ jobs:
           path: dist/*
 
   build-macos-cask:
-    name: Build Signed macOS Cask Bundle
+    name: Build macOS Cask Bundle
     needs: [plan-release]
     if: ${{ !cancelled() && needs.plan-release.result == 'success' && needs.plan-release.outputs.should_release == 'true' }}
     runs-on: macos-latest
@@ -434,7 +434,7 @@ jobs:
             fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::notice::Skipping signed macOS Cask build; missing GitHub Actions secrets: ${missing[*]}"
+            echo "::notice::Apple Developer ID secrets not configured; building ad-hoc signed macOS Cask bundle."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -451,8 +451,13 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: bash scripts/build-macos-app.sh "$RELEASE_VERSION" dist
 
-      - name: Upload signed macOS Cask artifact
-        if: steps.secrets.outputs.ready == 'true'
+      - name: Build ad-hoc signed Gitiverse.app
+        if: steps.secrets.outputs.ready != 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.plan-release.outputs.version }}
+        run: bash scripts/build-macos-app.sh "$RELEASE_VERSION" dist --ad-hoc
+
+      - name: Upload macOS Cask artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-macos-cask

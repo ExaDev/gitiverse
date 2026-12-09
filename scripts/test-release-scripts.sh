@@ -155,6 +155,8 @@ grep -q 'url "https://github.com/ExaDev/gitiverse/releases/download/v#{version}/
 grep -q 'name "Gitiverse"' "$CASK_FILE"
 grep -q 'depends_on formula: "exadev/gitiverse/gitiverse"' "$CASK_FILE"
 grep -q 'app "Gitiverse.app"' "$CASK_FILE"
+grep -q 'caveats <<~EOS' "$CASK_FILE"
+grep -q 'xattr -dr com.apple.quarantine /Applications/Gitiverse.app' "$CASK_FILE"
 if sh "$CASK_TEST_DIR/scripts/render-cask.sh" "" "$TEST_SHA" 2>/dev/null; then
   echo "FAIL: render-cask.sh accepted empty version" >&2
   exit 1
@@ -162,13 +164,15 @@ fi
 
 echo "PASS: scripts/render-cask.sh"
 
-# 4. On macOS, verify unsigned universal Swift Gitiverse.app packaging.
+# 4. On macOS, verify ad-hoc signed universal Swift Gitiverse.app Cask packaging.
 if [ "$(uname -s)" = "Darwin" ]; then
   APP_OUT_DIR="$TMP_DIR/app-out"
-  bash "$SCRIPT_DIR/build-macos-app.sh" "0.0.0" "$APP_OUT_DIR" --unsigned
+  bash "$SCRIPT_DIR/build-macos-app.sh" "0.0.0" "$APP_OUT_DIR" --ad-hoc
   APP_BUNDLE="$APP_OUT_DIR/Gitiverse.app"
   test -d "$APP_BUNDLE"
-  test ! -e "$APP_OUT_DIR/Gitiverse-macos.zip"
+  test -f "$APP_OUT_DIR/Gitiverse-macos.zip"
+  test -f "$APP_OUT_DIR/Gitiverse-macos.zip.sha256"
+  (cd "$APP_OUT_DIR" && shasum -a 256 -c "Gitiverse-macos.zip.sha256" >/dev/null)
   plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
   plutil -lint "$REPO_ROOT/macos/GitiverseHandler/entitlements.plist" >/dev/null
   lipo_out="$(lipo -info "$APP_BUNDLE/Contents/MacOS/GitiverseHandler")"
@@ -177,5 +181,5 @@ if [ "$(uname -s)" = "Darwin" ]; then
   codesign --verify --deep --strict "$APP_BUNDLE"
   grep -q "<string>0.0.0</string>" "$APP_BUNDLE/Contents/Info.plist"
   grep -q "<string>gitiverse</string>" "$APP_BUNDLE/Contents/Info.plist"
-  echo "PASS: scripts/build-macos-app.sh (--unsigned)"
+  echo "PASS: scripts/build-macos-app.sh (--ad-hoc)"
 fi
