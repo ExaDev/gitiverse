@@ -2,19 +2,23 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-  echo "Usage: $0 <version> <out_dir> [--unsigned]" >&2
+  echo "Usage: $0 <version> <out_dir> [--ad-hoc|--unsigned]" >&2
   exit 1
 fi
 
 VERSION="${1#v}"
 OUT_DIR="$2"
-UNSIGNED="false"
+AD_HOC="false"
 if [ "$#" -eq 3 ]; then
-  if [ "$3" != "--unsigned" ]; then
-    echo "error: unknown option '$3' (expected --unsigned)" >&2
-    exit 1
-  fi
-  UNSIGNED="true"
+  case "$3" in
+    --ad-hoc|--unsigned)
+      AD_HOC="true"
+      ;;
+    *)
+      echo "error: unknown option '$3' (expected --ad-hoc or --unsigned)" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -89,10 +93,14 @@ printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 plutil -lint "$APP_DIR/Contents/Info.plist"
 plutil -lint "$SRC_DIR/entitlements.plist"
 
-if [ "$UNSIGNED" = "true" ]; then
-  codesign --force --sign - "$APP_DIR"
-  codesign --verify --deep --strict "$APP_DIR"
-  echo "Built unsigned universal bundle at $APP_DIR"
+if [ "$AD_HOC" = "true" ]; then
+  codesign --force --deep --sign - "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+  FINAL_ZIP="$OUT_DIR/Gitiverse-macos.zip"
+  rm -f "$FINAL_ZIP" "$FINAL_ZIP.sha256"
+  ditto -c -k --keepParent "$APP_DIR" "$FINAL_ZIP"
+  (cd "$OUT_DIR" && shasum -a 256 "Gitiverse-macos.zip" > "Gitiverse-macos.zip.sha256")
+  echo "Built ad-hoc signed Cask archive at $FINAL_ZIP"
   exit 0
 fi
 
