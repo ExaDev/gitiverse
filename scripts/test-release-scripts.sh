@@ -155,10 +155,20 @@ grep -q 'url "https://github.com/ExaDev/gitiverse/releases/download/v#{version}/
 grep -q 'name "Gitiverse"' "$CASK_FILE"
 grep -q 'depends_on formula: "exadev/gitiverse/gitiverse"' "$CASK_FILE"
 grep -q 'app "Gitiverse.app"' "$CASK_FILE"
+if grep -q 'caveats <<~EOS' "$CASK_FILE"; then
+  echo "FAIL: default render-cask.sh emitted ad-hoc caveats" >&2
+  exit 1
+fi
+sh "$CASK_TEST_DIR/scripts/render-cask.sh" "v1.2.3" "$TEST_SHA" --ad-hoc
+ruby -c "$CASK_FILE" >/dev/null
 grep -q 'caveats <<~EOS' "$CASK_FILE"
 grep -q 'xattr -dr com.apple.quarantine /Applications/Gitiverse.app' "$CASK_FILE"
 if sh "$CASK_TEST_DIR/scripts/render-cask.sh" "" "$TEST_SHA" 2>/dev/null; then
   echo "FAIL: render-cask.sh accepted empty version" >&2
+  exit 1
+fi
+if sh "$CASK_TEST_DIR/scripts/render-cask.sh" "v1.2.3" "$TEST_SHA" --bogus 2>/dev/null; then
+  echo "FAIL: render-cask.sh accepted unknown flag" >&2
   exit 1
 fi
 
