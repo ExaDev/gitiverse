@@ -37,7 +37,7 @@ Each magic link stores its 128-bit single-use secret strictly inside the URL `#f
 ### Prerequisites
 
 - **Git 2.30+** on `PATH`
-- **Rust toolchain** (only required when building from source or installing via `cargo install`)
+- **Rust toolchain** (Edition 2024, Rust 1.85+; only required when building from source or installing via `cargo install`)
 
 ### Homebrew Tap (macOS and Linux)
 
@@ -70,7 +70,7 @@ Install published releases of `gitiverse` and `git-remote-gitiverse` from `crate
 cargo install gitiverse
 ```
 
-Prebuilt archives (`aarch64-macos`, `x86_64-macos`, `aarch64-linux`, `x86_64-linux`) are attached to each release on [GitHub Releases](https://github.com/ExaDev/gitiverse/releases). To build directly from a local source checkout (ensure `~/.cargo/bin` is on `PATH` so `git` finds `git-remote-gitiverse`):
+Prebuilt archives (`aarch64-macos`, `x86_64-macos`, `aarch64-linux`, `x86_64-linux`) are attached to each release on [GitHub Releases](https://github.com/ExaDev/gitiverse/releases). To build directly from a local source checkout (ensure `~/.cargo/bin` is prepended to `PATH` ahead of Homebrew or version-manager shims so `cargo` builds and `git` finds the newly installed `git-remote-gitiverse`):
 
 ```sh
 cargo install --locked --path crates/gitiverse
@@ -80,7 +80,7 @@ cargo install --locked --path crates/gitiverse
 
 Share any committed Git repository in one command, inspect it immediately in a browser, and let peers clone it with full Git history.
 
-1. Run `gitiverse share` inside any committed Git repository. When no background daemon is running, it stays live in the foreground until invited recipients finish receiving the repository and then exits automatically without leaving a background process behind. Press `d` while waiting to hand the session over to a background daemon, or pass `--detach` (`-d`) to hand over immediately:
+1. Run `gitiverse share` inside any committed Git repository. When no background daemon is running, it stays live in the foreground until live peer delivery or browser `sync.ack` confirms all recipients finished receiving the repository, and then exits automatically without leaving a background process behind (if a recipient pulls asynchronously via `offline_mailbox`, the sender is not notified automatically, so press `d` to hand over or `Ctrl+C` to exit). Press `d` while waiting to hand the session over to a background daemon, or pass `--detach` (`-d`) to hand over immediately:
 
 ```sh
 gitiverse share
@@ -127,14 +127,14 @@ gitiverse invite revoke <invite-id-hex>
 
 ### Collaborators, Governance, and Diverged Peer Branches
 
-Inside any working tree with a `gitiverse://` remote, `gitiverse repo` subcommands automatically infer the repository ID; outside a checkout, `repo info` and `repo sync` require the `gitiverse:<repo-hex>` prefix, while `repo visibility`, `repo maintainer add/remove <actor-id> [<repo-hex>]`, and `repo clone` also accept bare 64-character hex IDs:
+Inside any working tree with a `gitiverse://` remote, `gitiverse repo` subcommands automatically infer the repository ID; outside a checkout, `repo info` and `repo sync` require the `gitiverse:<repo-hex>` prefix, while `repo visibility [<repo-hex>] <public|private>`, `repo maintainer add/remove [<repo-hex>] <actor-id>`, and `repo clone` also accept bare 64-character hex IDs:
 
 ```sh
 gitiverse repo info
 gitiverse repo sync
 gitiverse repo visibility public
-gitiverse repo maintainer add <actor-id> [<repo-hex>]
-gitiverse repo maintainer remove <actor-id> [<repo-hex>]
+gitiverse repo maintainer add [<repo-hex>] <actor-id>
+gitiverse repo maintainer remove [<repo-hex>] <actor-id>
 ```
 
 When two peers commit concurrently on separate nodes, replication preserves every diverged branch non-destructively under `refs/peers/<signer>/heads/<branch>` instead of rejecting or overwriting history. Running `git fetch` or `gitiverse repo info` prints ready-to-run `git fetch <remote> refs/peers/... && git merge FETCH_HEAD` hints.
@@ -162,16 +162,17 @@ Commands run without a background daemon by default, starting temporary in-proce
 # Start detached background daemon logging to <home>/daemon.log:
 gitiverse daemon start --background
 
-# Foreground start runs quietly without banner output; verify readiness via status:
+# Foreground start runs quietly without banner output; verify readiness via status (`Relay hub` reflects `--relay-hub`, while `Hubs` lists configured upstream relays):
 gitiverse daemon start
 gitiverse daemon status
+# Shutdown returns asynchronously before closing sockets; allow a brief moment before restarting on the same port:
 gitiverse daemon stop
 
 # Serve the local Web UI standalone over local storage when the daemon is stopped (or started with --no-web):
 gitiverse web --listen 127.0.0.1:9420
 ```
 
-Configure custom listeners, relay hubs, or isolated local test nodes before starting with `gitiverse init` (passing `--no-hub --no-tailscale --no-lan` gives fast local-only tests without connecting to public hub peers, and re-running `gitiverse init` updates `config.toml` directly; give two local `GITIVERSE_HOME` nodes distinct loopback `--listen 127.0.0.1:<port>` addresses because the wildcard `0.0.0.0:9418` omits `direct-addr` from invites, making live `--no-offline` depend on hub/LAN/Tailscale discovery):
+Configure custom listeners, relay hubs, or isolated local test nodes before starting with `gitiverse init` (passing `--no-hub --no-tailscale --no-lan` gives fast local-only tests without connecting to public hub peers, and re-running `gitiverse init` updates `config.toml` directly; note that macOS caps Unix domain socket paths at 104 bytes `SUN_LEN`, so use a short `GITIVERSE_HOME` such as `/tmp/gv-a` for temporary test nodes, and give two local nodes distinct loopback `--listen 127.0.0.1:<port>` addresses because `0.0.0.0:9418` omits `direct-addr` from invites, making live `--no-offline` depend on hub/LAN/Tailscale discovery):
 
 ```sh
 # Isolated single-node or multi-daemon local test configuration (use distinct ports per local home, e.g. 19418 and 19419):
@@ -228,7 +229,7 @@ gitiverse checks list gitiverse:<repo-hex> --commit "$(git rev-parse HEAD)"
 gitiverse checks attest gitiverse:<repo-hex> --commit "$(git rev-parse HEAD)" --job test --status pass
 ```
 
-Declarative workflows live in `.gitiverse/ci.yml`, `.gitiverse/ci.yaml`, or `.gitiverse/ci.toml`. Jobs run inside hardened `docker run --network=none --read-only` containers when `image` is set, or via opt-in local host execution when `gitiverse init --ci --ci-allow-local` is set alongside `allow_local_process: true` in the job and `[ci]` allowlists in `$GITIVERSE_HOME/config.toml` (omitted fields such as `trusted_runners` and `container_fallback` use safe defaults):
+Declarative workflows live in `.gitiverse/ci.yml`, `.gitiverse/ci.yaml`, or `.gitiverse/ci.toml`. Jobs run inside hardened `docker run --network=none --read-only` containers when `image` is set, or via opt-in local host execution when `gitiverse init --ci --ci-allow-local` is set alongside `allow_local_process: true` in the job and `[ci]` allowlists in `$GITIVERSE_HOME/config.toml` (restart any already-running daemon after editing `[ci]` settings so it reloads `config.toml`; omitted fields such as `trusted_runners` and `container_fallback` use safe defaults):
 
 ```yaml
 # .gitiverse/ci.yml
