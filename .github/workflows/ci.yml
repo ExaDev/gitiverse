@@ -96,7 +96,11 @@ jobs:
             test -n "$cask_sha"
             tmp_cask="$(mktemp)"
             cp Casks/gitiverse.rb "$tmp_cask"
-            scripts/render-cask.sh "$cask_version" "$cask_sha"
+            if grep -q 'caveats <<~EOS' "$tmp_cask"; then
+              scripts/render-cask.sh "$cask_version" "$cask_sha" --ad-hoc
+            else
+              scripts/render-cask.sh "$cask_version" "$cask_sha"
+            fi
             if ! cmp -s Casks/gitiverse.rb "$tmp_cask"; then
               cp "$tmp_cask" Casks/gitiverse.rb
               rm -f "$tmp_cask"
